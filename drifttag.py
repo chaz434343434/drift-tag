@@ -2,7 +2,7 @@
 """DRIFT TAG - top-down drift tag for up to 10 cars: 4 keyboard layouts, Xbox controllers and CPUs.
 
 Run:       py -3.9 drifttag.py
-Self-test: py -3.9 drifttag.py --selftest OUTDIR   (headless, no window)
+Self-test: py -3.9 drifttag.py --selftest OUTDIR [core items duel ten]   (headless, no window; all parts by default)
 """
 import os
 import sys
@@ -40,15 +40,11 @@ MUT = (169, 191, 174)
 PX = 2             # screen pixels per art pixel
 LW, LH = W // PX, H // PX
 
-# ------------------------------------------------------------------ track
-SC = 0.8
-_LOOP = [(220, 170), (700, 120), (1000, 210), (1400, 150), (1490, 450), (1400, 830),
-         (1000, 880), (800, 760), (600, 880), (200, 850), (110, 500)]
-_CONN = [[(1000, 210), (960, 465), (800, 760)],
-         [(110, 500), (500, 520), (960, 465), (1490, 450)],
-         [(220, 170), (400, 330), (500, 520)]]
-ROADS = [([(x * SC, y * SC) for x, y in _LOOP], True)] + \
-        [([(x * SC, y * SC) for x, y in c], False) for c in _CONN]
+# ------------------------------------------------------------------ maps
+GRASS_DEEP = 90     # px past the road edge where the rough is at its thickest
+FC = 4              # distance field cell
+FW, FH = W // FC, H // FC
+_gx, _gy = np.meshgrid((np.arange(FW) + .5) * FC, (np.arange(FH) + .5) * FC)
 
 
 def spline(p, closed):
@@ -65,28 +61,128 @@ def spline(p, closed):
     return out
 
 
-LINES = [spline(p, c) for p, c in ROADS]
-LS = LINES[0]
-SEGA = np.array([L[i] for L in LINES for i in range(len(L) - 1)], float)
-SEGB = np.array([L[i + 1] for L in LINES for i in range(len(L) - 1)], float)
+def poly(*p):
+    """Straight road through the given points."""
+    out = []
+    for (x0, y0), (x1, y1) in zip(p, p[1:]):
+        n = max(1, round(math.hypot(x1 - x0, y1 - y0) / 20))
+        out += [(x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n) for i in range(n)]
+    return out + [p[-1]]
 
 
-def dist_to_road(P):
-    best = np.full(len(P), 1e18)
+def rect_loop(x0, y0, x1, y1, r):
+    """A rectangle of road with rounded corners."""
+    arc = lambda cx, cy, a: [(cx + math.cos(math.radians(a + k * 15)) * r, cy + math.sin(math.radians(a + k * 15)) * r)
+                             for k in range(7)]
+    p = arc(x0 + r, y0 + r, 180) + arc(x1 - r, y0 + r, 270) + arc(x1 - r, y1 - r, 0) + arc(x0 + r, y1 - r, 90)
+    return poly(*p, p[0])
+
+
+def _loop():
+    s = [(220, 170), (700, 120), (1000, 210), (1400, 150), (1490, 450), (1400, 830), (1000, 880), (800, 760), (600, 880),
+         (200, 850), (110, 500)]
+    c = [[(1000, 210), (960, 465), (800, 760)], [(110, 500), (500, 520), (960, 465), (1490, 450)],
+         [(220, 170), (400, 330), (500, 520)]]
+    k = lambda pts: [(x * .8, y * .8) for x, y in pts]
+    return [spline(k(s), True)] + [spline(k(p), False) for p in c]
+
+
+def _dunes():
+    return [spline([(130, 400), (220, 180), (430, 130), (640, 400), (850, 670), (1060, 640), (1150, 400), (1060, 170),
+                    (850, 130), (640, 400), (430, 670), (220, 640)], True),
+            spline([(430, 130), (640, 110), (850, 130)], False), spline([(430, 670), (640, 690), (850, 670)], False)]
+
+
+def _frost():
+    ring = spline([(640, 285), (800, 325), (835, 410), (790, 490), (640, 525), (490, 490), (445, 410), (480, 325)], True)
+    return [spline([(130, 250), (330, 125), (640, 115), (940, 120), (1150, 240), (1160, 470), (1000, 660), (680, 690),
+                    (330, 680), (130, 540)], True), ring,
+            spline([(445, 410), (290, 390), (118, 395)], False), spline([(835, 410), (1000, 370), (1172, 350)], False),
+            spline([(640, 525), (650, 610), (680, 690)], False), spline([(480, 325), (400, 230), (330, 125)], False)]
+
+
+def _city():
+    return [rect_loop(110, 115, 1170, 695, 70), poly((470, 115), (470, 695)), poly((820, 115), (820, 695)),
+            poly((110, 405), (1170, 405))]
+
+
+def _volcano():
+    return [spline([(170, 190), (450, 120), (690, 220), (920, 120), (1140, 210), (1110, 430), (1160, 640), (890, 690),
+                    (660, 570), (430, 690), (160, 640), (210, 410)], True),
+            spline([(690, 220), (650, 400), (660, 570)], False), spline([(210, 410), (430, 420), (650, 400)], False),
+            spline([(650, 400), (880, 380), (1110, 430)], False)]
+
+
+def _yard():
+    return [rect_loop(110, 115, 1170, 695, 90), poly((300, 115), (980, 695)), poly((980, 115), (300, 695))]
+
+
+# deco: what stands off the road.  grip: how well tyres hold the tarmac (1 = normal).
+MAPS = [
+    dict(name='Green Loop', roads=_loop, ramps=4, deco='tree', ndeco=42, grip=1.0, sky=None, pattern='mow',
+         note='The classic. Trees and long straights.',
+         ground=[(86, 156, 72), (70, 136, 62), (54, 114, 52), (40, 94, 44), (30, 76, 37)],
+         road=[(72, 74, 80), (63, 65, 71), (55, 57, 63)], edge=(42, 44, 48), dash=(178, 180, 172),
+         tuft=[(24, 60, 30), (96, 164, 76), (70, 136, 62)], dust=(120, 98, 60), rut=(66, 70, 36)),
+    dict(name='Dust Eight', roads=_dunes, ramps=5, deco='cactus', ndeco=40, grip=.9, sky='dust', pattern='dune',
+         note='A desert figure eight. Watch the crossing.',
+         ground=[(230, 200, 136), (218, 184, 118), (202, 164, 100), (182, 142, 84), (160, 120, 72)],
+         road=[(114, 102, 94), (102, 91, 84), (90, 80, 75)], edge=(74, 64, 58), dash=(238, 216, 152),
+         tuft=[(120, 96, 50), (190, 176, 96), (160, 146, 78)], dust=(214, 184, 126), rut=(150, 112, 66)),
+    dict(name='Frostbite', roads=_frost, ramps=4, deco='pine', ndeco=46, grip=.42, sky='snow', pattern='drift',
+         note='Icy roads: long, slippery drifts.',
+         ground=[(238, 244, 252), (222, 232, 244), (202, 216, 234), (180, 198, 222), (158, 178, 208)],
+         road=[(122, 138, 160), (108, 124, 146), (95, 109, 131)], edge=(74, 88, 110), dash=(216, 234, 250),
+         tuft=[(120, 146, 184), (250, 252, 255), (214, 226, 242)], dust=(244, 248, 255), rut=(150, 170, 200)),
+    dict(name='Neon City', roads=_city, ramps=4, deco='building', ndeco=30, grip=1.0, sky='rain', pattern='tiles',
+         note='Night streets with tight 90 degree corners.',
+         ground=[(74, 76, 94), (66, 68, 85), (58, 60, 76), (52, 54, 69), (46, 48, 62)],
+         road=[(42, 43, 55), (36, 37, 48), (31, 32, 42)], edge=(48, 196, 214), dash=(250, 206, 70),
+         tuft=None, dust=(120, 122, 146), rut=(34, 34, 46), night=True),
+    dict(name='Lava Run', roads=_volcano, ramps=5, deco='rock', ndeco=36, grip=.95, sky='ember', pattern='lava',
+         note='Molten rock everywhere off the road.',
+         ground=[(88, 70, 68), (74, 58, 58), (62, 48, 50), (50, 38, 42), (40, 30, 35)],
+         road=[(62, 58, 64), (54, 50, 56), (46, 43, 49)], edge=(158, 66, 40), dash=(240, 152, 84),
+         tuft=[(28, 20, 24), (110, 84, 78), (88, 66, 64)], dust=(96, 70, 64), rut=(30, 22, 26)),
+    dict(name='Big Air Yard', roads=_yard, ramps=10, deco='container', ndeco=22, grip=1.0, sky=None, pattern='dirt',
+         note='Ramps all over the place. Stay in the air.',
+         ground=[(174, 138, 94), (160, 124, 84), (143, 109, 74), (125, 94, 63), (107, 80, 55)],
+         road=[(140, 140, 142), (128, 128, 131), (116, 116, 120)], edge=(92, 90, 90), dash=(242, 202, 62),
+         tuft=[(84, 62, 42), (190, 156, 110), (150, 118, 80)], dust=(176, 142, 100), rut=(98, 72, 48)),
+]
+
+
+def rough(d):
+    """0 right at the road edge (short verge) .. 1 out in the thick stuff."""
+    if d <= HW:
+        return 0.0
+    x = min(1.0, (d - HW) / GRASS_DEEP)
+    return x * x * (3 - 2 * x)
+
+
+def grass_top(g):
+    """Top-speed multiplier off the road: barely slower on the verge, under half in the thick stuff."""
+    return .88 - .46 * g
+
+
+def frame_at(L, i):
+    (x0, y0), (x1, y1) = L[max(0, i - 1)], L[min(len(L) - 1, i + 1)]
+    return L[i][0], L[i][1], math.atan2(y1 - y0, x1 - x0)
+
+
+def road_field():
+    """Distance from every cell to the nearest road centre line (exact near roads, 'far' beyond that)."""
+    out = np.full((FH, FW), 400.0 ** 2)
+    pad = HW + GRASS_DEEP + 60
     for a, b in zip(SEGA, SEGB):
-        d = b - a
-        dd = float(d @ d) or 1.0
-        t = np.clip(((P - a) @ d) / dd, 0, 1)
-        q = a + t[:, None] * d
-        best = np.minimum(best, ((P - q) ** 2).sum(1))
-    return np.sqrt(best)
-
-
-FC = 4
-FW, FH = W // FC, H // FC
-_gx, _gy = np.meshgrid((np.arange(FW) + .5) * FC, (np.arange(FH) + .5) * FC)
-DF = dist_to_road(np.stack([_gx.ravel(), _gy.ravel()], 1)).reshape(FH, FW)
-DFL = DF.tolist()
+        i0, i1 = max(0, int((min(a[0], b[0]) - pad) / FC)), min(FW, int((max(a[0], b[0]) + pad) / FC) + 1)
+        j0, j1 = max(0, int((min(a[1], b[1]) - pad) / FC)), min(FH, int((max(a[1], b[1]) + pad) / FC) + 1)
+        X, Y = _gx[j0:j1, i0:i1], _gy[j0:j1, i0:i1]
+        dx, dy = b - a
+        t = np.clip(((X - a[0]) * dx + (Y - a[1]) * dy) / (dx * dx + dy * dy or 1.0), 0, 1)
+        q = (X - a[0] - t * dx) ** 2 + (Y - a[1] - t * dy) ** 2
+        out[j0:j1, i0:i1] = np.minimum(out[j0:j1, i0:i1], q)
+    return np.sqrt(out)
 
 
 def df(x, y):
@@ -97,65 +193,89 @@ def df(x, y):
     return DFL[j][i]
 
 
-GRASS_DEEP = 90     # px past the road edge where the grass is at its thickest
-
-
-def rough(d):
-    """0 right at the road edge (short verge) .. 1 out in the thick clumps."""
-    if d <= HW:
-        return 0.0
-    x = min(1.0, (d - HW) / GRASS_DEEP)
-    return x * x * (3 - 2 * x)
-
-
-def grass_top(g):
-    """Top-speed multiplier on grass: barely slower on the verge, under half in the clumps."""
-    return .88 - .46 * g
-
-
-def frame_at(L, i):
-    (x0, y0), (x1, y1) = L[max(0, i - 1)], L[min(len(L) - 1, i + 1)]
-    return L[i][0], L[i][1], math.atan2(y1 - y0, x1 - x0)
-
-
-# trees: solid, out on the grass
-TREES = []
-_r = random.Random(7)
-for _ in range(900):
-    if len(TREES) >= 42:
-        break
-    x, y, r = _r.uniform(20, W - 20), _r.uniform(20, H - 20), _r.uniform(12, 22)
-    if df(x, y) < HW + r + 26 or (y < 70 and (x < 290 or x > 990 or abs(x - 640) < 90)):
-        continue
-    if any((x - a) ** 2 + (y - b) ** 2 < (r + c + 26) ** 2 for a, b, c in TREES):
-        continue
-    TREES.append((x, y, r))
-TREE_HIT = [(x, y, r * .7) for x, y, r in TREES]
-TM = np.zeros((FH, FW), bool)
-for x, y, r in TREE_HIT:
-    TM |= (_gx - x) ** 2 + (_gy - y) ** 2 < (r + CR + 2) ** 2
-TML = TM.tolist()
-
-
 def in_tree(x, y):
     i, j = int(x / FC), int(y / FC)
     return not (0 <= i < FW and 0 <= j < FH) or TML[j][i]
 
 
-RAMPS = [frame_at(LS, 24), frame_at(LS, 103), frame_at(LS, 121), frame_at(LINES[2], 26)]   # all on straights
-ITEM_SPOTS = [LS[48][:2], LS[86][:2], LS[160][:2], LINES[2][32][:2], LINES[3][6][:2], LINES[1][9][:2]]
-ITEMS = ['nitro', 'oil', 'ghost', 'shock', 'spring']
-ITEM_W = [3, 2, 2, 2, 2]
-ITEM_NAME = {'nitro': 'Nitro', 'oil': 'Oil slick', 'ghost': 'Ghost', 'shock': 'Shock', 'spring': 'Spring'}
+def place_deco(m, seed):
+    """Solid things off the road: (x, y, hx, hy, r, kind, tall). A box of half size hx, hy with corners rounded by r."""
+    rnd, out = random.Random(seed), []
+    for _ in range(4000):
+        if len(out) >= m['ndeco']:
+            break
+        x, y, k, tall = rnd.uniform(20, W - 20), rnd.uniform(20, H - 20), m['deco'], 0
+        if (y < 74 and abs(x - 640) < 100) or y > H - 60:
+            continue
+        if k == 'building':
+            hx, hy, r, tall = rnd.randrange(18, 48, 2), rnd.randrange(14, 34, 2), 3, rnd.randrange(8, 18)
+        elif k == 'container':
+            hx, hy, r = rnd.choice([(28, 11), (28, 11), (12, 26)]) + (3,)
+            tall = rnd.choice((7, 7, 13))
+        else:
+            hx = hy = 0
+            r = rnd.uniform(12, 22) * (.8 if k == 'cactus' else 1)
+            if k == 'cactus' and rnd.random() < .35 or k == 'rock' and rnd.random() < .4:
+                k = 'rock' if k == 'cactus' else 'snag'
+        gap = HW + (14 if hx else 26)
+        if hx:                                   # the whole footprint, and the roof drawn above it, must clear the road
+            pts = [(x + sx * hx, y + sy) for sx in (-1, -.5, 0, .5, 1) for sy in (-hy - tall * 2, -hy, 0, hy)]
+            if any(df(px, py) < gap for px, py in pts) or not (hx + 6 < x < W - hx - 6 and hy + 6 < y):
+                continue
+        elif df(x, y) < gap + r:
+            continue
+        if any(max(abs(x - o[0]) - hx - o[2], 0) ** 2 + max(abs(y - o[1]) - hy - o[3] - (o[6] + tall), 0) ** 2
+               < (r + o[4] + 26) ** 2 for o in out):
+            continue
+        out.append((x, y, hx, hy, r if hx else r * .7, k, tall if hx else r))
+    return out
 
-# nav grid for the CPU: grass is allowed but costs more
+
+def even(L, gap=20):
+    """Points every `gap` px along a line, with headings: (x, y, a)."""
+    out, s = [], 0.0
+    for (x0, y0), (x1, y1) in zip(L, L[1:]):
+        d = math.hypot(x1 - x0, y1 - y0)
+        while d and s <= d:
+            out.append((x0 + (x1 - x0) * s / d, y0 + (y1 - y0) * s / d, math.atan2(y1 - y0, x1 - x0)))
+            s += gap
+        s -= d
+    return out
+
+
+def place_ramps_items(m, seed):
+    """Ramps on the straightest bits of road away from junctions, ? boxes spread out over what is left."""
+    rnd = random.Random(seed)
+    rows = [even(L) for L in LINES]
+    flat = [(li, i, p) for li, row in enumerate(rows) for i, p in enumerate(row)]
+    ok = []
+    for li, i, (x, y, a) in flat:
+        row = rows[li]
+        if i < 5 or i > len(row) - 6 or any(
+                (lj != li or abs(j - i) > 8) and (x - q[0]) ** 2 + (y - q[1]) ** 2 < 104 ** 2 for lj, j, q in flat):
+            continue
+        turn = max(abs(math.remainder(row[i + k][2] - a, 2 * math.pi)) for k in (-4, -2, 2, 4))
+        ok.append((turn + rnd.uniform(0, .06), x, y, a))
+    ramps = []
+    for gap in (300, 240, 190, 150):
+        for turn, x, y, a in sorted(ok):
+            if len(ramps) < m['ramps'] and turn < .4 and all((x - r[0]) ** 2 + (y - r[1]) ** 2 > gap * gap for r in ramps):
+                ramps.append((x, y, a))
+    spots = []
+    free = [p for _, _, p in flat if all((p[0] - r[0]) ** 2 + (p[1] - r[1]) ** 2 > 95 ** 2 for r in ramps)]
+    while len(spots) < 8 and free:
+        p = max(free, key=lambda q: min([(q[0] - s[0]) ** 2 + (q[1] - s[1]) ** 2 for s in spots] or [rnd.random()]))
+        spots.append((p[0], p[1]))
+    return ramps, spots
+
+
+# nav grid for the CPU: going off the road is allowed but costs more
 G = 32
 GW, GH = W // G, H // G
 NN = GW * GH
 NCX = [(k % GW + .5) * G for k in range(NN)]
 NCY = [(k // GW + .5) * G for k in range(NN)]
-NOK = [not in_tree(NCX[k], NCY[k]) for k in range(NN)]
-NROAD = [df(NCX[k], NCY[k]) < HW - 4 for k in range(NN)]
+NXA, NYA = np.array(NCX), np.array(NCY)
 
 
 def centre_point(x, y):
@@ -166,28 +286,72 @@ def centre_point(x, y):
     return float(q[i, 0]), float(q[i, 1])
 
 
-# where the CPU aims for each nav cell: road cells are pulled onto the road's centre line
-NAIM = []
-for k in range(NN):
-    if NROAD[k]:
-        qx, qy = centre_point(NCX[k], NCY[k])
-        NAIM.append((NCX[k] * .25 + qx * .75, NCY[k] * .25 + qy * .75))
-    else:
-        NAIM.append((NCX[k], NCY[k]))
-ADJ = [[] for _ in range(NN)]
-for k in range(NN):
-    if not NOK[k]:
-        continue
-    i, j = k % GW, k // GW
-    for dj in (-1, 0, 1):
-        for di in (-1, 0, 1):
-            ii, jj = i + di, j + dj
-            if (di or dj) and 0 <= ii < GW and 0 <= jj < GH and NOK[jj * GW + ii]:
-                m = jj * GW + ii
-                if in_tree((NCX[k] + NCX[m]) / 2, (NCY[k] + NCY[m]) / 2):
-                    continue
-                ADJ[k].append((m, G * math.hypot(di, dj) * (1 if NROAD[k] and NROAD[m] else
-                                                                1.5 + 4 * rough(df(NCX[m], NCY[m])))))
+_MAPS = {}
+MAP_VARS = ('MAP', 'MAPI', 'LINES', 'LS', 'SEGA', 'SEGB', 'DF', 'DFL', 'DECO', 'TM', 'TML', 'RAMPS', 'ITEM_SPOTS',
+            'NOK', 'NROAD', 'NROADA', 'NAIM', 'ADJ', 'STARTS')
+
+
+def load_map(i):
+    """Make map i the current one (built once, then kept)."""
+    v = globals()
+    if i in _MAPS:
+        v.update(_MAPS[i])
+        return
+    m = MAPS[i]
+    v['MAP'], v['MAPI'] = m, i
+    v['LINES'] = m['roads']()
+    v['LS'] = LINES[0]
+    v['SEGA'] = np.array([L[k] for L in LINES for k in range(len(L) - 1)], float)
+    v['SEGB'] = np.array([L[k + 1] for L in LINES for k in range(len(L) - 1)], float)
+    v['DF'] = road_field()
+    v['DFL'] = DF.tolist()
+    v['DECO'] = place_deco(m, 7 + i)
+    tm = np.zeros((FH, FW), bool)
+    for x, y, hx, hy, r, _, _ in DECO:
+        tm |= np.maximum(np.abs(_gx - x) - hx, 0) ** 2 + np.maximum(np.abs(_gy - y) - hy, 0) ** 2 < (r + CR + 2) ** 2
+    v['TM'], v['TML'] = tm, tm.tolist()
+    v['RAMPS'], v['ITEM_SPOTS'] = place_ramps_items(m, 3 + i)
+    if i == 0:                                        # the first map keeps its hand-placed ramps
+        v['RAMPS'] = [frame_at(LS, 24), frame_at(LS, 103), frame_at(LS, 121), frame_at(LINES[2], 26)]
+        v['ITEM_SPOTS'] = [LS[48], LS[86], LS[160], LINES[2][32], LINES[3][6], LINES[1][9], LS[2], LS[69]]
+    v['STARTS'] = [p for L in LINES for p in even(L, 24)
+                   if all((p[0] - r[0]) ** 2 + (p[1] - r[1]) ** 2 > 60 ** 2 for r in RAMPS)]
+    v['NOK'] = [not in_tree(NCX[k], NCY[k]) for k in range(NN)]
+    v['NROAD'] = [df(NCX[k], NCY[k]) < HW - 4 for k in range(NN)]
+    v['NROADA'] = np.array(NROAD)
+    aim = []                 # where the CPU aims for each cell: road cells are pulled onto the road's centre line
+    for k in range(NN):
+        if NROAD[k]:
+            qx, qy = centre_point(NCX[k], NCY[k])
+            aim.append((NCX[k] * .25 + qx * .75, NCY[k] * .25 + qy * .75))
+        else:
+            aim.append((NCX[k], NCY[k]))
+    v['NAIM'] = aim
+    adj = [[] for _ in range(NN)]
+    for k in range(NN):
+        if not NOK[k]:
+            continue
+        ci, cj = k % GW, k // GW
+        for dj in (-1, 0, 1):
+            for di in (-1, 0, 1):
+                ii, jj = ci + di, cj + dj
+                if (di or dj) and 0 <= ii < GW and 0 <= jj < GH and NOK[jj * GW + ii]:
+                    n = jj * GW + ii
+                    if in_tree((NCX[k] + NCX[n]) / 2, (NCY[k] + NCY[n]) / 2):
+                        continue
+                    adj[k].append((n, G * math.hypot(di, dj) * (1 if NROAD[k] and NROAD[n] else
+                                                                1.5 + 4 * rough(df(NCX[n], NCY[n])))))
+    v['ADJ'] = adj
+    _MAPS[i] = {k: v[k] for k in MAP_VARS}
+
+
+def start_grid(n):
+    """n starting places spread as far apart as the roads allow."""
+    out = [random.choice(STARTS)]
+    while len(out) < n:
+        out.append(max(STARTS, key=lambda p: min((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 for q in out)))
+    random.shuffle(out)
+    return out
 
 
 def node_at(x, y):
@@ -206,7 +370,8 @@ def node_at(x, y):
     return best
 
 
-def dijk(s):
+def dijk(s, pen=None):
+    """Shortest driving cost from node s to everywhere; pen adds a cost for entering each node."""
     d, pv = [1e18] * NN, [-1] * NN
     if s < 0:
         return d, pv
@@ -217,7 +382,7 @@ def dijk(s):
         if du > d[u]:
             continue
         for v, w in ADJ[u]:
-            nd = du + w
+            nd = du + w if pen is None else du + w + pen[v]
             if nd < d[v]:
                 d[v] = nd
                 pv[v] = u
@@ -233,6 +398,32 @@ def los(x1, y1, x2, y2, road_only):
         if in_tree(x, y) or (road_only and df(x, y) > HW - 8):
             return False
     return True
+
+
+load_map(0)
+
+# ------------------------------------------------------------------ power-ups
+# name: (label, colour, how often it turns up, what it does)
+ITEM = {
+    'nitro': ('Nitro', (255, 140, 50), 3, 'Full boost bar and a rocket start.'),
+    'spring': ('Spring', (120, 235, 120), 2, 'Blast off the ground. Nobody can tag you in the air.'),
+    'shock': ('Shock', (110, 180, 255), 2, 'Lightning zaps the enemy: half speed and jumpy steering.'),
+    'oil': ('Oil slick', (150, 130, 200), 2, 'Drop a puddle behind you. Whoever hits it spins out.'),
+    'ghost': ('Ghost', (225, 235, 255), 2, 'Drive through everyone. You cannot be tagged.'),
+    'rocket': ('Rocket', (255, 80, 70), 2, 'A homing rocket that blows the enemy off the road.'),
+    'blast': ('Shockwave', (255, 215, 90), 2, 'Throws every car near you away.'),
+    'shield': ('Shield', (90, 230, 255), 2, 'A bubble that blocks the next tag or attack.'),
+    'magnet': ('Magnet', (255, 90, 120), 2, 'IT pulls cars in. Everybody else pushes IT away.'),
+    'swap': ('Swap', (200, 120, 255), 1.5, 'Trade places with another car.'),
+    'freeze': ('Freeze', (160, 230, 255), 1.5, 'Ice blast: cars near you freeze solid for a moment.'),
+    'giant': ('Giant', (255, 170, 70), 1.5, 'Grow huge. Shove cars around, nothing slows you off-road.'),
+    'slow': ('Time warp', (180, 110, 255), 1.5, 'Everybody else drives in slow motion.'),
+    'tornado': ('Tornado', (190, 205, 215), 1.5, 'Let a twister loose. It flings whoever it touches.'),
+}
+ITEMS = list(ITEM)
+ITEM_W = [ITEM[k][2] for k in ITEMS]
+NEAR = 280           # danger points: how close to IT you must be to earn any
+PT_RATE = 10         # points per second when you are right on IT's bumper
 
 
 # ------------------------------------------------------------------ actors
@@ -268,6 +459,7 @@ class AI:
 
     def reset(self):
         self.t, self.path, self.st, self.rev, self.goal = random.uniform(0, self.re), [], 0.0, 0.0, -1
+        self.mood, self.nerve, self.prey = 0.0, 200.0, None      # nerve: how close to IT this driver dares to go
 
 
 SKILL = {'easy': (.84, .45), 'normal': (.94, .25), 'hard': (1.0, .12)}
@@ -279,6 +471,7 @@ class Car:
         self.i, self.col, self.name, self.ctrl = i, col, name, ctrl     # ctrl: ('kb', layout) ('pad', id) ('cpu', skill)
         self.ai = AI(*SKILL[ctrl[1]]) if ctrl[0] == 'cpu' else None
         self.wins = self.tags = 0
+        self.pts = self.rpts = self.rtime = 0.0     # secret danger points: total, this round, seconds spent running
         self.alive = True
         self.reset(0, 0, 0)
 
@@ -289,6 +482,8 @@ class Car:
         self.boost, self.bst = .25, False
         self.air, self.airmax = 0.0, 1.0
         self.ghost = self.shock = self.spin = self.nitro = self.ramp_cd = 0.0
+        self.ice = self.shield = self.mag = self.big = self.slow = self.clock = self.after = 0.0
+        self.jet = False
         self.spin_dir = 1
         self.item, self.held = None, 0.0
         self.inp = Inp()
@@ -405,6 +600,12 @@ class Sound:
                   'zap': T(1400, 300, .25, .25, 'saw'), 'oil': T(300, 80, .3, .35, 'noise'),
                   'bump': T(90, 50, .12, .5, 'sine'), 'win': T(330, 660, .6, .3, 'saw'),
                   'nitro': T(200, 500, .5, .2, 'saw'), 'out': T(500, 90, .7, .3, 'saw'),
+                  'boom': T(150, 30, .55, .6, 'noise'), 'rocket': T(300, 900, .5, .3, 'noise'),
+                  'shield': T(500, 1500, .3, .25, 'sine'), 'ghost': T(900, 300, .5, .22, 'sine'),
+                  'magnet': T(120, 180, .6, .3, 'saw'), 'swap': T(1200, 200, .35, .25, 'sine'),
+                  'freeze': T(2200, 900, .4, .2, 'sine'), 'grow': T(90, 380, .5, .3, 'saw'),
+                  'slow': T(700, 60, .9, .3, 'sine'), 'wind': T(200, 420, .8, .3, 'noise'),
+                  'crown': T(520, 1560, .7, .3, 'sq'), **{f'bar{k}': T(260 + k * 40, 260 + k * 40, .07, .14) for k in range(24)},
                   'join': T(500, 900, .15, .25, 'sine'), 'leave': T(700, 350, .15, .25, 'sine')}
         n = np.random.uniform(-1, 1, self.sr)
         n = np.convolve(n, np.ones(6) / 6, 'same')
@@ -444,12 +645,26 @@ class Sound:
 
 
 # ------------------------------------------------------------------ game
+class Fx:
+    """One short-lived visual effect (drawn by App.draw_fx). t < 0 means it has not started yet."""
+    __slots__ = ('kind', 'x', 'y', 't', 'dur', 'col', 'a', 'car', 'top')
+
+    def __init__(self, kind, x, y, dur, col, a=None, car=None, top=True, delay=0.0):
+        self.kind, self.x, self.y, self.t, self.dur = kind, x, y, -delay, dur
+        self.col, self.a, self.car, self.top = col, a, car, top
+
+
+FIRE = [(255, 240, 170), (255, 200, 80), (255, 140, 50), (220, 70, 40)]
+WHITE = (255, 255, 255)
+
+
 class Game:
     def __init__(self, snd):
         self.snd = snd
         self.skid = pygame.Surface((LW, LH), pygame.SRCALPHA)
         self.rumble = lambda car, lo, hi, ms: None
-        self.stats = {'jumps': 0, 'tags': 0, 'used': {}, 'pickups': 0, 'grass': 0.0, 'spins': 0, 'rounds': 0}
+        self.stats = {'jumps': 0, 'tags': 0, 'used': {}, 'pickups': 0, 'grass': 0.0, 'spins': 0, 'rounds': 0, 'blocks': 0}
+        self.shake = 0.0
         self.start_demo()
 
     # ---- flow
@@ -461,13 +676,14 @@ class Game:
             self.ban = [t, sub, col, life, life]
 
     def start_demo(self):
-        self.demo, self.duel, self.winner = True, False, None
-        self.cars = [Car(i, COLORS[i], 'CPU', ('cpu', 'normal')) for i in range(4)]
-        self.round = 0
+        self.demo, self.duel, self.winner, self.why_it = True, False, None, ''
+        self.cars = [Car(i, COLORS[i], 'CPU', ('cpu', 'normal')) for i in range(5)]
+        self.round, self.next_it = 0, None
         self.next_round()
 
-    def start_match(self, slots, skill):
-        """slots: ('kb', layout) / ('pad', instance id) / ('cpu', None), in seat order."""
+    def start_match(self, slots, skill, first_it=None, gift=None):
+        """slots: ('kb', layout) / ('pad', instance id) / ('cpu', None), in seat order.
+        first_it: seat that starts as IT.  gift: (seat, power-up) for the winner of the last game."""
         self.demo, self.winner = False, None
         ncpu = sum(1 for k, _ in slots if k == 'cpu')
         cars, hn, cn = [], 0, 0
@@ -480,23 +696,30 @@ class Game:
                 cars.append(Car(i, COLORS[i], f'P{hn}', (kind, key)))
         self.cars = cars
         self.duel = len(cars) == 2
-        self.round, self.first_it = 0, random.randrange(len(cars))
+        self.round = 0
+        self.first_it = random.randrange(len(cars)) if first_it is None else first_it % len(cars)
+        self.next_it = cars[self.first_it]
+        self.why_it = '' if first_it is None else 'fewest points last game'
         self.next_round()
+        if gift:
+            cars[gift[0] % len(cars)].item = gift[1]
 
     def next_round(self):
         self.round += 1
         al = self.alive()
-        L = len(LS) - 1
-        off = 0 if self.duel else random.randrange(L)
-        for k, c in enumerate(al):
-            c.reset(*frame_at(LS, int(off + k * L / len(al)) % L))
-        self.it = self.cars[(self.first_it + self.round - 1) % 2] if self.duel else random.choice(al)
-        self.parts, self.oils, self.bolts = [], [], []
+        for c, p in zip(al, start_grid(len(al))):
+            c.reset(*p)
+            c.rpts = c.rtime = 0.0
+        if self.duel:
+            self.it = self.cars[(self.first_it + self.round - 1) % 2]
+        else:
+            self.it = self.next_it if self.next_it in al else random.choice(al)
+        self.parts, self.oils, self.bolts, self.fxs, self.rockets, self.twisters = [], [], [], [], [], []
         self.spots = [[x, y, 0.0] for x, y in ITEM_SPOTS]
         self.skid.fill((0, 0, 0, 0))
         self.time_left = 30 if self.demo else (ROUND_TIME if self.duel else 45)
         self.phase, self.phase_t, self.last_n = 'count', (.5 if self.demo else 3.0), 4
-        self.tag_cd = self.flash = 0.0
+        self.tag_cd = self.flash = self.shake = 0.0
         self.ban = None
         self._itf, self._itf_t = None, 0.0
 
@@ -509,25 +732,29 @@ class Game:
         if self.duel:
             w = [c for c in self.cars if c is not self.it][0]
             w.wins += 1
+            w.pts += w.rpts                      # whoever is IT at the buzzer keeps nothing from this round
             if w.wins >= WIN_ROUNDS:
-                self.winner = w
-            self.banner(f'{w.name} takes it', f'{self.it.name} was IT at the buzzer', w.col, 2.8)
+                self.winner = max(self.cars, key=lambda c: (c.pts, c.wins))
+            self.banner(f'{w.name} takes it', f'{self.it.name} was IT at the buzzer and loses this round\'s points', w.col, 2.8)
             self.snd.play('win')
         else:
             out = self.it
+            for c in self.alive():
+                c.pts += c.rpts
             out.alive = False
             for c in self.alive():
                 c.wins += 1
-            for k in range(40):
-                a, s = random.uniform(0, 6.3), random.uniform(40, 260)
-                self.parts.append([out.x, out.y, math.cos(a) * s, math.sin(a) * s, 6, 8, 1.0, 1.0,
-                                   (90, 90, 90) if k % 3 else out.col, 220])
+            self.boom(out.x, out.y, 60)
+            self.burst(out.x, out.y, 26, [(90, 90, 90), (90, 90, 90), out.col], 40, 260, 6, 8, 1.0, 220)
             left = self.alive()
             if len(left) == 1:
-                self.winner = left[0]
+                self.winner = max(self.cars, key=lambda c: (c.pts, c.wins))
                 self.banner(f'{out.name} is OUT', f'{left[0].name} is the last car standing!', out.col, 2.8)
             else:
-                self.banner(f'{out.name} is OUT', f'{len(left)} cars left', out.col, 2.8)
+                shy = min(left, key=lambda c: c.rpts / c.rtime if c.rtime > 5 else 1e9)     # stayed furthest from IT
+                self.next_it, self.why_it = shy, 'stayed furthest away'
+                self.banner(f'{out.name} is OUT', f'{len(left)} left. {shy.name} kept the furthest from IT, so is IT next!',
+                            out.col, 2.8)
             self.rumble(out, 1, 1, 600)
             self.snd.play('out')
 
@@ -535,24 +762,33 @@ class Game:
         o = self.it
         self.it = n
         n.frz, self.tag_cd, self.flash = 2.0, 2.3, .22
+        n.ghost = 0.0
         o.tags += 1
         self.stats['tags'] += 1
         self.banner('TAG!', f'{n.name} is IT', n.col, 1.1)
-        for k in range(26):
-            a, s = random.uniform(0, 6.3), random.uniform(50, 200)
-            self.parts.append([(n.x + o.x) / 2, (n.y + o.y) / 2, math.cos(a) * s, math.sin(a) * s, 4, -3, .7, .7,
-                               n.col if k % 2 else (255, 255, 255), 255])
+        x, y = (n.x + o.x) / 2, (n.y + o.y) / 2
+        self.burst(x, y, 30, [n.col, WHITE], 50, 230, 4, -3, .7)
+        self.ring(x, y, 6, 90, .45, n.col, 5)
+        self.ring(x, y, 4, 60, .35, WHITE, 3, delay=.06)
+        self.fxs.append(Fx('star', x, y, .22, WHITE, 46))
+        self.kick(5)
         self.snd.play('tag')
         self.rumble(n, .9, .9, 350)
         self.rumble(o, .3, .5, 150)
 
+    def open_to(self, c, o):
+        return not (o.ghost > 0 or o.air > 0 or o.shield > 0)
+
     def prey(self, c):
-        """Nearest car for the IT car to chase (ghosts and flyers count as far away)."""
+        """The car IT is after (ghosts, flyers and shielded cars count as far away)."""
+        t = c.ai.prey if c.ai else None
+        if t is not None and t.alive and t is not c and self.open_to(c, t):
+            return t
         best, bd = None, 1e18
         for o in self.cars:
             if o is c or not o.alive:
                 continue
-            d = (o.x - c.x) ** 2 + (o.y - c.y) ** 2 + (4e5 if o.ghost > 0 or o.air > 0 else 0)
+            d = (o.x - c.x) ** 2 + (o.y - c.y) ** 2 + (0 if self.open_to(c, o) else 4e5)
             if d < bd:
                 bd, best = d, o
         return best
@@ -561,47 +797,297 @@ class Game:
         return self.prey(c) if c is self.it else self.it
 
     def it_field(self):
-        n = node_at(self.it.x, self.it.y)
+        """(driving cost from IT to every node, the same but with the road ahead of IT counted as closer)."""
+        it = self.it
+        n = node_at(it.x, it.y)
         if self._itf is None or self._itf[0] != n or self._itf_t <= 0:
-            self._itf, self._itf_t = (n, dijk(n)[0]), .2
-        return self._itf[1]
+            B = np.array(dijk(n)[0])
+            sp = math.hypot(it.vx, it.vy)
+            E = B
+            if sp > 60:
+                dx, dy = NXA - it.x, NYA - it.y
+                d = np.maximum(np.hypot(dx, dy), 1)
+                E = B - np.clip((dx * it.vx + dy * it.vy) / (d * sp), 0, 1) * min(sp, 320) * .5 * np.exp(-d / 320)
+            self._itf, self._itf_t = (n, B, E), .15
+        return self._itf[1], self._itf[2]
+
+    # ---- effects
+    def kick(self, k):
+        if not self.demo:
+            self.shake = min(9.0, max(self.shake, k))
+
+    def ring(self, x, y, r0, r1, dur, col, w=3, top=False, delay=0.0):
+        self.fxs.append(Fx('ring', x, y, dur, col, (r0, r1, w), None, top, delay))
+
+    def burst(self, x, y, n, cols, s0, s1, r=4, dr=-4, life=.6, alpha=255):
+        for _ in range(n):
+            if len(self.parts) > 700:
+                return
+            a, s, l = random.uniform(0, 6.3), random.uniform(s0, s1), life * random.uniform(.6, 1.1)
+            self.parts.append([x, y, math.cos(a) * s, math.sin(a) * s, r, dr, l, l, random.choice(cols), alpha])
+
+    def boom(self, x, y, r):
+        """Explosion: flash, fireball, smoke, two shock rings."""
+        self.fxs.append(Fx('star', x, y, .18, WHITE, r * 1.1))
+        self.fxs.append(Fx('ball', x, y, .4, FIRE[1], r * .8))
+        self.ring(x, y, 8, r * 1.7, .45, FIRE[1], 5)
+        self.ring(x, y, 4, r * 1.2, .4, WHITE, 3, delay=.07)
+        self.burst(x, y, 26, FIRE, 60, 300, 6, -6, .7)
+        self.burst(x, y, 12, [(70, 66, 66), (96, 92, 90)], 20, 90, 7, 12, 1.1, 170)
+        self.kick(7)
+        self.snd.play('boom')
+
+    def pop(self, c, kind):
+        if not self.demo:
+            self.fxs.append(Fx('pop', c.x, c.y, 1.0, ITEM[kind][1], kind, c))
+
+    def blocked(self, c):
+        """True when c shrugs an attack off (ghost, or a shield that pops)."""
+        if c.ghost > 0:
+            return True
+        if c.shield > 0:
+            c.shield = 0.0
+            self.stats['blocks'] += 1
+            self.ring(c.x, c.y, 26, 80, .4, ITEM['shield'][1], 4, top=True)
+            self.burst(c.x, c.y, 22, [ITEM['shield'][1], WHITE], 90, 240, 3, -3, .5)
+            self.snd.play('shield')
+            return True
+        return False
 
     # ---- items
-    def launch(self, c, dur):
+    def launch(self, c, dur, jet=True):
+        """Into the air, with a blast from underneath when jet is on."""
         c.air = c.airmax = dur
+        c.jet = jet
         c.ramp_cd = dur + .3
         self.stats['jumps'] += 1
         self.snd.play('jump')
         self.rumble(c, .2, .4, 120)
+        if jet:
+            fx, fy = math.cos(c.a), math.sin(c.a)
+            self.fxs.append(Fx('star', c.x, c.y, .16, FIRE[0], 34, top=False))
+            self.fxs.append(Fx('ball', c.x, c.y, .28, FIRE[2], 24, top=False))
+            self.ring(c.x, c.y, 8, 74, .4, FIRE[1], 5)
+            self.ring(c.x, c.y, 4, 50, .35, WHITE, 3, delay=.05)
+            self.burst(c.x - fx * 6, c.y - fy * 6, 18, FIRE, 60, 210, 4, -5, .45)
+            self.burst(c.x, c.y, 16, [MAP['dust'], (226, 222, 212)], 70, 170, 5, 12, .6, 170)
+
+    def knock(self, c, x, y, force, hop=.4):
+        """Throw c away from (x, y)."""
+        dx, dy = c.x - x, c.y - y
+        d = math.hypot(dx, dy) or 1.0
+        c.vx += dx / d * force
+        c.vy += dy / d * force
+        if c.air <= 0:
+            self.launch(c, hop, False)
+        self.rumble(c, 1, .7, 350)
 
     def use_item(self, c):
         it = c.item
-        if not it or c.frz > 0 or self.phase != 'play' or not c.alive:
+        if not it or c.frz > 0 or c.ice > 0 or self.phase != 'play' or not c.alive:
             return
-        o = self.foe(c)
         if it == 'spring' and c.air > 0:
             return
+        o = self.foe(c)
+        others = [q for q in self.alive() if q is not c]
         c.item, c.held = None, 0.0
         self.stats['used'][it] = self.stats['used'].get(it, 0) + 1
+        col = ITEM[it][1]
+        fx, fy = math.cos(c.a), math.sin(c.a)
+        self.pop(c, it)
+        self.ring(c.x, c.y, 6, 44, .3, col, 3)
+        self.burst(c.x, c.y, 10, [col, WHITE], 50, 150, 3, -3, .45)
         if it == 'nitro':
             c.boost, c.nitro = 1.0, 1.5
+            bx, by = c.x - fx * 18, c.y - fy * 18
+            self.fxs.append(Fx('star', bx, by, .18, FIRE[0], 32))
+            for k in range(3):
+                self.ring(bx - fx * k * 16, by - fy * k * 16, 4, 34 - k * 7, .35, FIRE[min(3, k + 1)], 3, delay=k * .05)
+            for _ in range(22):
+                a, s = c.a + math.pi + random.uniform(-.5, .5), random.uniform(120, 340)
+                self.parts.append([bx, by, math.cos(a) * s, math.sin(a) * s, 5, -6, .5, .5, random.choice(FIRE), 255])
+            self.kick(3)
             self.snd.play('nitro')
             self.rumble(c, .4, .2, 500)
         elif it == 'oil':
-            self.oils.append([c.x - math.cos(c.a) * 28, c.y - math.sin(c.a) * 28, 14.0, c.i, 1.0])
+            x, y = c.x - fx * 28, c.y - fy * 28
+            self.oils.append([x, y, 14.0, c.i, 1.0])
+            self.burst(x, y, 16, [(20, 20, 28), (44, 42, 62), (96, 84, 140)], 40, 150, 4, -5, .5)
             self.snd.play('oil')
         elif it == 'ghost':
             c.ghost = 3.0
-            self.snd.play('pick')
+            for k in range(3):
+                self.ring(c.x, c.y, 50 - k * 12, 6, .4, col, 2, top=True, delay=k * .07)      # sucked inwards
+            self.burst(c.x, c.y, 16, [(225, 235, 255), (180, 190, 240)], 20, 80, 5, 6, .9, 120)
+            self.snd.play('ghost')
         elif it == 'shock':
             if o:
-                if o.ghost <= 0:
+                if not self.blocked(o):
                     o.shock = 2.2
                     self.rumble(o, .8, .8, 400)
                 self.bolts.append([c, o, .7, .7])          # stays hooked to both cars
+                self.fxs.append(Fx('tint', 0, 0, .18, (150, 200, 255), 70))
+                self.fxs.append(Fx('star', o.x, o.y, .2, WHITE, 40, o))
+            self.kick(4)
             self.snd.play('zap')
         elif it == 'spring':
             self.launch(c, .85)
+            for k in range(3):
+                self.ring(c.x, c.y, 6, 60 + k * 26, .45, col, 4, delay=k * .07)
+            self.kick(3)
+        elif it == 'rocket':
+            self.rockets.append([c.x + fx * 16, c.y + fy * 16, c.a, c, o, 4.0])
+            for _ in range(12):
+                a, s = c.a + math.pi + random.uniform(-.7, .7), random.uniform(40, 160)
+                self.parts.append([c.x, c.y, math.cos(a) * s, math.sin(a) * s, 5, 8, .7, .7, (200, 196, 190), 170])
+            self.snd.play('rocket')
+        elif it == 'blast':
+            self.fxs.append(Fx('star', c.x, c.y, .2, WHITE, 60, c))
+            for k in range(4):
+                self.ring(c.x, c.y, 10, 190 - k * 24, .5, col if k % 2 == 0 else WHITE, 6 - k, delay=k * .06)
+            self.burst(c.x, c.y, 30, [col, WHITE, MAP['dust']], 120, 380, 4, -4, .6)
+            for q in others:
+                d = math.hypot(q.x - c.x, q.y - c.y)
+                if d < 180 and not self.blocked(q):
+                    self.knock(q, c.x, c.y, 460 - d * 1.2)
+            self.kick(7)
+            self.snd.play('boom')
+        elif it == 'shield':
+            c.shield = 7.0
+            self.ring(c.x, c.y, 60, 26, .3, col, 4, top=True)
+            self.snd.play('shield')
+        elif it == 'magnet':
+            c.mag = 2.2
+            self.snd.play('magnet')
+        elif it == 'swap':
+            if c is self.it:              # land where the most cars are
+                q = max(others, key=lambda q: sum(math.hypot(q.x - r.x, q.y - r.y) < 260 for r in others) + random.random())
+            else:                         # get as far from IT as you can
+                q = max((q for q in others if q is not self.it), default=None,
+                        key=lambda q: (q.x - self.it.x) ** 2 + (q.y - self.it.y) ** 2) or self.it
+            if self.blocked(q):
+                q = None
+            if q:
+                self.fxs.append(Fx('trail', c.x, c.y, .5, col, (q.x, q.y)))
+                for a in ('x', 'y', 'a', 'vx', 'vy'):
+                    va, vb = getattr(c, a), getattr(q, a)
+                    setattr(c, a, vb)
+                    setattr(q, a, va)
+                for z in (c, q):
+                    z.rw = None
+                    if z.ai:
+                        z.ai.reset()
+                    self.fxs.append(Fx('beam', z.x, z.y, .55, col, 30))
+                    self.ring(z.x, z.y, 40, 6, .35, WHITE, 3, top=True)
+                    self.burst(z.x, z.y, 14, [col, WHITE], 40, 170, 3, -3, .6)
+                self.tag_cd = max(self.tag_cd, .6)
+            self.snd.play('swap')
+        elif it == 'freeze':
+            self.fxs.append(Fx('spikes', c.x, c.y, .7, col, [(random.uniform(0, 6.3), random.uniform(60, 165))
+                                                             for _ in range(26)], top=False))
+            self.ring(c.x, c.y, 10, 175, .45, col, 6)
+            self.ring(c.x, c.y, 6, 150, .45, WHITE, 3, delay=.06)
+            self.burst(c.x, c.y, 30, [col, WHITE], 60, 260, 3, -2, .9)
+            for q in others:
+                if math.hypot(q.x - c.x, q.y - c.y) < 170 and not self.blocked(q):
+                    q.ice = 1.4
+                    self.rumble(q, .6, .9, 500)
+            self.kick(3)
+            self.snd.play('freeze')
+        elif it == 'giant':
+            c.big = 5.0
+            for k in range(3):
+                self.ring(c.x, c.y, 8, 90 - k * 18, .4, col, 5 - k, delay=k * .06)
+            self.kick(4)
+            self.snd.play('grow')
+        elif it == 'slow':
+            for q in others:
+                if q.ghost <= 0:
+                    q.slow = 3.0
+            c.clock = 3.0
+            self.fxs.append(Fx('tint', 0, 0, 3.0, (110, 50, 200), 62))
+            for k in range(3):
+                self.ring(c.x, c.y, 10, 900, .9, col, 5 - k, delay=k * .12)
+            self.snd.play('slow')
+        elif it == 'tornado':
+            self.twisters.append([c.x + fx * 40, c.y + fy * 40, c.a, 6.0, c])
+            self.burst(c.x + fx * 40, c.y + fy * 40, 18, [col, MAP['dust']], 40, 170, 5, 6, .8, 150)
+            self.snd.play('wind')
+
+    def step_items(self, dt):
+        """Everything power-ups leave running: rockets, tornadoes, magnets."""
+        al = self.alive()
+        keep = []
+        for r in self.rockets:
+            r[5] -= dt
+            o = r[4]
+            if o is None or not o.alive:
+                o = r[4] = self.foe(r[3])
+            if o:
+                e = math.remainder(math.atan2(o.y - r[1], o.x - r[0]) - r[2], 2 * math.pi)
+                r[2] += max(-4.6 * dt, min(4.6 * dt, e))
+            r[0] += math.cos(r[2]) * 470 * dt
+            r[1] += math.sin(r[2]) * 470 * dt
+            if random.random() < .55 and len(self.parts) < 600:
+                hot = random.random() < .5
+                self.parts.append([r[0] - math.cos(r[2]) * 9, r[1] - math.sin(r[2]) * 9, random.uniform(-14, 14),
+                                   random.uniform(-14, 14), 4, -4 if hot else 9, .3 if hot else .7, .3 if hot else .7,
+                                   random.choice(FIRE) if hot else (190, 186, 182), 255 if hot else 150])
+            hit = next((q for q in al if q is not r[3] and (q.x - r[0]) ** 2 + (q.y - r[1]) ** 2 < 22 ** 2 and
+                        (q is o or q.ghost <= 0)), None)
+            if hit or r[5] <= 0 or not (-20 < r[0] < W + 20 and -20 < r[1] < H + 20):
+                self.boom(r[0], r[1], 56)
+                for q in al:
+                    if q is not r[3] and math.hypot(q.x - r[0], q.y - r[1]) < 70 and not self.blocked(q):
+                        self.knock(q, r[0] - math.cos(r[2]) * 8, r[1] - math.sin(r[2]) * 8, 260, .45)
+                        q.spin, q.spin_dir = 1.0, random.choice((-1, 1))
+            else:
+                keep.append(r)
+        self.rockets = keep
+        for w in self.twisters:
+            w[3] -= dt
+            o = self.foe(w[4]) if w[4].alive else None
+            if o:
+                e = math.remainder(math.atan2(o.y - w[1], o.x - w[0]) - w[2], 2 * math.pi)
+                w[2] += max(-1.8 * dt, min(1.8 * dt, e)) + math.sin(w[3] * 3) * .9 * dt
+            w[0] = max(20, min(W - 20, w[0] + math.cos(w[2]) * 135 * dt))
+            w[1] = max(20, min(H - 20, w[1] + math.sin(w[2]) * 135 * dt))
+            if random.random() < .35 and len(self.parts) < 600:
+                a = random.uniform(0, 6.3)
+                self.parts.append([w[0] + math.cos(a) * 22, w[1] + math.sin(a) * 14, -math.sin(a) * 110, math.cos(a) * 70 - 20,
+                                   3, 4, .5, .5, MAP['dust'], 170])
+            for q in al:
+                if q is w[4] or q.air > 0 or q.ramp_cd > 0 or (q.x - w[0]) ** 2 + (q.y - w[1]) ** 2 > 30 ** 2:
+                    continue
+                if self.blocked(q):
+                    q.ramp_cd = .6
+                    continue
+                a = random.uniform(0, 6.3)
+                q.vx, q.vy = math.cos(a) * 280, math.sin(a) * 280
+                self.launch(q, .8, False)
+                q.spin, q.spin_dir = 1.3, random.choice((-1, 1))
+                self.ring(q.x, q.y, 6, 60, .4, ITEM['tornado'][1], 4)
+                self.rumble(q, .9, .6, 600)
+        self.twisters = [w for w in self.twisters if w[3] > 0]
+        for c in al:
+            if c.mag > 0:
+                c.mag -= dt
+                pull = c is self.it
+                for q in al:
+                    if q is c or q.ghost > 0 or q.shield > 0 or (not pull and q is not self.it):
+                        continue
+                    dx, dy = c.x - q.x, c.y - q.y
+                    d = math.hypot(dx, dy) or 1.0
+                    if d < 300:
+                        f = (620 if pull else -760) * (1 - d / 340) * dt
+                        q.vx += dx / d * f
+                        q.vy += dy / d * f
+            if (c.nitro > 0 or c.ghost > 0 or c.slow > 0 or c.air > 0 or c.bst) and not self.demo:
+                c.after -= dt                                      # ghostly copies left behind
+                if c.after <= 0 and c.vx * c.vx + c.vy * c.vy > 80 ** 2:
+                    c.after = .05
+                    col = (WHITE if c.ghost > 0 else ITEM['slow'][1] if c.slow > 0 else FIRE[2] if c.nitro > 0 else c.col)
+                    self.fxs.append(Fx('after', c.x, c.y, .28, col, (c.a, c.z), top=False))
 
     # ---- CPU
     def think(self, c, o, dt):
@@ -613,27 +1099,12 @@ class Game:
         it = c is self.it
         if ai.t <= 0:
             ai.t = ai.re
-            sn, on = node_at(c.x, c.y), node_at(o.x, o.y)
-            A, pv = dijk(sn)
-            goal = on
-            if not it:
-                B = self.it_field()
-                bs, bf, bfi, goal = -1e18, -1, on, -1
-                for k in range(NN):
-                    if A[k] > 1e17 or not NROAD[k]:
-                        continue
-                    if B[k] > bf:
-                        bf, bfi = B[k], k
-                    if A[k] < B[k] - 90:
-                        s = B[k] + min(A[k], 450) * .5
-                        if s > bs:
-                            bs, goal = s, k
-                g0 = ai.goal                       # stick with the old escape route unless it is lost
-                if 0 <= g0 < NN and A[g0] < B[g0] - 60 and B[g0] + min(A[g0], 450) * .5 > bs * .85:
-                    goal = g0
-                if goal < 0:
-                    goal = bfi
-                ai.goal = goal
+            sn = node_at(c.x, c.y)
+            if it:
+                A, pv = dijk(sn, (self.behind(c) * .5 + np.where(NROADA, 0, 14)).tolist())
+                goal, o = self.pick_prey(c, A) or (node_at(o.x, o.y), o)
+            else:
+                pv, goal = self.runner_goal(c, sn)
             P, u = [], goal
             while u >= 0 and u != sn and len(P) < 300:
                 P.append(u)
@@ -658,22 +1129,27 @@ class Game:
                     tx, ty = o.x, o.y
                 else:
                     tx, ty = c.x + math.cos(c.a) * 100, c.y + math.sin(c.a) * 100
-        ang = math.atan2(ty - c.y, tx - c.x) - c.a
-        ang = math.atan2(math.sin(ang), math.cos(ang))
+        ang = math.remainder(math.atan2(ty - c.y, tx - c.x) - c.a, 2 * math.pi)
         sp, aa = math.hypot(c.vx, c.vy), abs(ang)
+        icy = MAP['grip'] < .7
         p.s = max(-1.0, min(1.0, ang * 2.4))
         p.t = 1 if aa < 1.2 else (-1 if sp > 90 else .6)     # brake, then turn tight
-        p.hb = 1 if aa > .8 and sp > 180 else 0
-        far = next(((qx, qy) for qx, qy, _ in ai.path if math.hypot(qx - c.x, qy - c.y) > 150), None)
+        p.hb = 1 if aa > .8 and sp > 180 and not icy else 0
+        far = next(((qx, qy) for qx, qy, _ in ai.path if math.hypot(qx - c.x, qy - c.y) > (190 if icy else 150)), None)
         if far and here_road:                      # slow down for the bend coming up
-            fa = math.atan2(far[1] - c.y, far[0] - c.x) - c.a
-            fa = abs(math.atan2(math.sin(fa), math.cos(fa)))
+            fa = abs(math.remainder(math.atan2(far[1] - c.y, far[0] - c.x) - c.a, 2 * math.pi))
             want = 999 if fa < .35 else 260 if fa < .6 else 200 if fa < .9 else 150 if fa < 1.3 else 110
+            if icy:
+                want *= .8
             if sp > want + 25:
                 p.t = -1
             elif sp > want:
                 p.t = 0
-        p.b = 1 if c.boost > .3 and aa < .25 and sp > 110 and (d_o > 120 if it else d_o < 300) else 0
+        if here_road and sp > 130 and not (it and d_o < 170):      # about to run off the edge: lift, or brake
+            k = .42 if icy else .3
+            if df(c.x + c.vx * k, c.y + c.vy * k) > HW:
+                p.t = -1 if sp > 190 else 0
+        p.b = 1 if c.boost > .3 and aa < .25 and sp > 110 and (d_o > 120 if it else d_o < 170) else 0
         if sp < 25 and p.t > 0:
             ai.st += dt
         else:
@@ -683,31 +1159,120 @@ class Game:
         if ai.rev > 0:
             ai.rev -= dt
             p.t, p.s, p.hb, p.b = -1, -p.s, 0, 0
-        if c.item:
-            behind = (o.x - c.x) * math.cos(c.a) + (o.y - c.y) * math.sin(c.a) < 0
-            k = c.item
-            use = c.held > 12
-            if k == 'nitro':
-                use |= aa < .3 and (d_o > 150 if it else d_o < 300)
-            elif k == 'oil':
-                use |= (not it) and behind and d_o < 260
-            elif k == 'ghost':
-                use |= (not it) and d_o < 110
-            elif k == 'shock':
-                use |= d_o < (340 if it else 200)
-            elif k == 'spring':
-                use |= (not it) and d_o < 80
-            if use:
-                self.use_item(c)
+        if c.item and self.want_item(c, o, it, d_o, aa):
+            self.use_item(c)
+
+    def behind(self, c):
+        """Extra cost for the nodes just behind a moving car, so routes flow on instead of doubling back."""
+        sp = math.hypot(c.vx, c.vy)
+        if sp < 70:
+            return np.zeros(NN)
+        dx, dy = NXA - c.x, NYA - c.y
+        d = np.maximum(np.hypot(dx, dy), 1)
+        return np.clip(-(dx * c.vx + dy * c.vy) / (d * sp) - .1, 0, 1) * np.clip(1 - d / 170, 0, 1) * min(sp, 320) * .9
+
+    def pick_prey(self, c, A):
+        """IT chases whoever is quickest to reach, and does not dither between targets."""
+        best, bs = None, 1e18
+        for o in self.alive():
+            if o is c:
+                continue
+            n = node_at(o.x, o.y)
+            s = A[n] + (0 if self.open_to(c, o) else 500) - (90 if o is c.ai.prey else 0) - (120 if o.ice > 0 or o.spin > 0 else 0)
+            if s < bs:
+                bs, best = s, (n, o)
+        if best:
+            c.ai.prey = best[1]
+        return best
+
+    def runner_goal(self, c, sn):
+        """Where a runner drives. It wants to hang around IT to earn danger points, at a distance it dares,
+        away from the other runners, and never somewhere IT gets to first. When IT gets too close it bolts."""
+        ai = c.ai
+        ai.mood -= ai.re
+        if ai.mood <= 0:                              # every few seconds: how close do I dare to get?
+            ai.mood, ai.nerve = random.uniform(3, 7), random.uniform(130, 300)
+        it = self.it
+        B, E = self.it_field()
+        safe = c.ghost > 0 or c.shield > 0
+        want = ai.nerve * (.6 if safe else 1)
+        if it.frz > 0 or it.ice > 0:                  # no points off a frozen IT: use the time to spread out
+            want = max(want, 230)
+        avoid = want * .75
+        pen = np.clip(avoid - E, 0, None) * (.4 if safe else 1.6)
+        pen = pen + self.behind(c) + np.where(NROADA, 0, 45)      # stay on the tarmac, do not spin round for nothing
+        A, pv = dijk(sn, pen.tolist())
+        A = np.array(A)
+        reach = NROADA & (A < 1e17)
+        first = reach & (A < B - 40)
+        crowd = np.zeros(NN)
+        for q in self.alive():
+            if q is c or q is it:
+                continue
+            gx, gy = (NCX[q.ai.goal], NCY[q.ai.goal]) if q.ai and q.ai.goal >= 0 else (q.x + q.vx * .5, q.y + q.vy * .5)
+            crowd += np.clip(1 - np.hypot(NXA - gx, NYA - gy) / 230, 0, 1) * 230
+            crowd += np.clip(1 - np.hypot(NXA - q.x, NYA - q.y) / 150, 0, 1) * 90
+        scared = E[sn] < want * .55
+        if scared:
+            s = np.minimum(B, 650) - .35 * A - crowd * .7
+        else:
+            s = -np.abs(E - want) * 1.1 - .12 * A - np.clip(240 - A, 0, None) * .6 - crowd
+            if c.item is None:                        # pick up a box if one is handy
+                for x, y, cd in self.spots:
+                    if cd <= 0:
+                        s = s + np.clip(1 - np.hypot(NXA - x, NYA - y) / 40, 0, 1) * 170
+        if ai.goal >= 0:                              # do not change your mind for nothing
+            s = s + np.clip(1 - np.hypot(NXA - NCX[ai.goal], NYA - NCY[ai.goal]) / 110, 0, 1) * 80
+        if first.any():
+            goal = int(np.where(first, s, -1e18).argmax())
+        else:
+            goal = int(np.where(reach, B - .2 * A, -1e18).argmax())
+        ai.goal = goal
+        return pv, goal
+
+    def want_item(self, c, o, it, d_o, aa):
+        k = c.item
+        if c.held > 14:
+            return True
+        if c.held < .6:
+            return False
+        fwd = (o.x - c.x) * math.cos(c.a) + (o.y - c.y) * math.sin(c.a)
+        if k == 'nitro':
+            return aa < .3 and (d_o > 150 if it else d_o < 200)
+        if k == 'oil':
+            return not it and fwd < 0 and d_o < 260
+        if k in ('ghost', 'shield'):
+            return not it and d_o < 110
+        if k == 'shock':
+            return d_o < (340 if it else 200)
+        if k == 'spring':
+            return not it and d_o < 80
+        if k == 'rocket':
+            return d_o < (380 if it else 260)
+        if k == 'blast':
+            return not it and d_o < 110
+        if k == 'magnet':
+            return d_o < (230 if it else 130)
+        if k == 'swap':
+            return d_o > 330 if it else d_o < 90
+        if k == 'freeze':
+            return d_o < 140
+        if k == 'giant':
+            return d_o < 260 if it else (not c.on_road or d_o < 130)
+        if k == 'slow':
+            return d_o < (300 if it else 150)
+        if k == 'tornado':
+            return d_o < 280 and (it or fwd > 0)
+        return False
 
     # ---- physics
     def step(self, c, dt):
         p = c.inp
-        for a in ('frz', 'ghost', 'shock', 'nitro', 'ramp_cd'):
+        for a in ('frz', 'ghost', 'shock', 'nitro', 'ramp_cd', 'ice', 'shield', 'big', 'clock'):
             v = getattr(c, a)
             if v > 0:
                 setattr(c, a, v - dt)
-        fr = c.frz > 0
+        fr = c.frz > 0 or c.ice > 0
         if c.air > 0:                               # flying: no grip, a little air control
             c.air -= dt
             da = p.s * 1.6 * dt
@@ -725,13 +1290,14 @@ class Game:
                 if not self.demo:
                     self.snd.play('land')
                 self.rumble(c, .5, .2, 120)
-                for _ in range(10):
-                    a = random.uniform(0, 6.3)
-                    self.parts.append([c.x, c.y, math.cos(a) * 60, math.sin(a) * 60, 5, 10, .5, .5, (200, 190, 160), 140])
+                self.ring(c.x, c.y, 8, 56, .32, (232, 226, 210), 4)          # thump
+                self.burst(c.x, c.y, 14, [MAP['dust'], (214, 208, 196)], 60, 170, 5, 10, .5, 160)
+                if not c.ai:
+                    self.kick(3)
             return
         d0 = df(c.x, c.y)
         road = d0 < HW
-        gr = rough(d0)
+        gr = rough(d0) * (0 if c.big > 0 else 1)
         c.on_road = road
         if not road and self.phase == 'play':
             self.stats['grass'] += dt
@@ -749,7 +1315,7 @@ class Game:
         vf = c.vx * fx + c.vy * fy
         vl = -c.vx * fy + c.vy * fx
         top = TOP * (1.05 if c is self.it and self.phase == 'play' else 1) * (c.ai.k if c.ai else 1)
-        top *= (1 if road else grass_top(gr)) * (.5 if c.shock > 0 else 1)
+        top *= (1 if road or c.big > 0 else grass_top(gr)) * (.5 if c.shock > 0 else 1)
         if p.t > 0:
             if vf < top:
                 vf += 450 * p.t * dt * (1 if road else .9 - .4 * gr)
@@ -778,7 +1344,7 @@ class Game:
         elif not road:
             g = 5 - 2 * gr
         else:
-            g = 2.4 if abs(vl) > 100 else 9
+            g = (2.4 if abs(vl) > 100 else 9) * MAP['grip']
         nv = vl * math.exp(-(g + (5 if fr else 0)) * dt)
         if vf > 0:
             vf += abs(vl - nv) * .4
@@ -791,19 +1357,30 @@ class Game:
         c.x += c.vx * dt
         c.y += c.vy * dt
         self.bounds(c)
-        for tx, ty, tr in TREE_HIT:                 # trees are solid
+        for tx, ty, hx, hy, tr, _, _ in DECO:         # trees, buildings and so on are solid
             dx, dy = c.x - tx, c.y - ty
             rr = tr + CR
-            if abs(dx) < rr and abs(dy) < rr and dx * dx + dy * dy < rr * rr:
-                d = math.hypot(dx, dy) or .01
-                ux, uy = dx / d, dy / d
-                c.x, c.y = tx + ux * rr, ty + uy * rr
+            if abs(dx) < rr + hx and abs(dy) < rr + hy:
+                nx, ny = max(-hx, min(hx, dx)), max(-hy, min(hy, dy))      # nearest point of the core box
+                ex, ey = dx - nx, dy - ny
+                d = math.hypot(ex, ey)
+                if d >= rr:
+                    continue
+                if d < .01:                               # dead centre: out through the nearest side
+                    if hx - abs(dx) < hy - abs(dy):
+                        ex, ey, nx = (1 if dx >= 0 else -1), 0, (hx if dx >= 0 else -hx)
+                    else:
+                        ex, ey, ny = 0, (1 if dy >= 0 else -1), (hy if dy >= 0 else -hy)
+                    d = 1
+                ux, uy = ex / d, ey / d
+                c.x, c.y = tx + nx + ux * rr, ty + ny + uy * rr
                 vn = c.vx * ux + c.vy * uy
                 if vn < 0:
                     c.vx, c.vy = (c.vx - ux * vn * 1.4) * .85, (c.vy - uy * vn * 1.4) * .85
                     if vn < -130 and not self.demo:
                         self.snd.play('bump')
                         self.rumble(c, .8, .4, 160)
+                        self.burst(c.x - ux * 10, c.y - uy * 10, 8, [MAP['dust'], WHITE], 40, 130, 3, -3, .4)
         if c.ramp_cd <= 0 and sp > 110:
             for rx, ry, ra in RAMPS:
                 dx, dy = c.x - rx, c.y - ry
@@ -814,6 +1391,9 @@ class Game:
         if c.spin <= 0:
             for ol in self.oils:
                 if (ol[3] != c.i or ol[4] <= 0) and (c.x - ol[0]) ** 2 + (c.y - ol[1]) ** 2 < 22 ** 2 and c.ghost <= 0:
+                    if self.blocked(c):
+                        ol[2] = 0
+                        break
                     c.spin, c.spin_dir = 1.0, random.choice((-1, 1))
                     self.stats['spins'] += 1
                     self.snd.play('oil')
@@ -824,6 +1404,11 @@ class Game:
                 if s[2] <= 0 and (c.x - s[0]) ** 2 + (c.y - s[1]) ** 2 < 24 ** 2:
                     c.item, c.held, s[2] = random.choices(ITEMS, ITEM_W)[0], 0.0, 7.0
                     self.stats['pickups'] += 1
+                    col = ITEM[c.item][1]
+                    self.pop(c, c.item)
+                    self.ring(s[0], s[1], 6, 58, .4, col, 4)
+                    self.ring(s[0], s[1], 4, 36, .3, WHITE, 2, delay=.05)
+                    self.burst(s[0], s[1], 16, [(255, 214, 96), col, WHITE], 60, 190, 4, -4, .5)
                     if not c.ai:
                         self.snd.play('pick')
                     break
@@ -834,13 +1419,13 @@ class Game:
         if road:
             mark, col = (c.slip > 60 or p.hb) and sp > 50, (26, 26, 30, 70)
         else:
-            mark, col = sp > 40, (66, 70, 36, 80)
+            mark, col = sp > 40, (*MAP['rut'], 80)
         if mark and c.rw:
             for k in (0, 1):
                 pygame.draw.line(self.skid, col, (c.rw[k][0] / PX, c.rw[k][1] / PX), (w[k][0] / PX, w[k][1] / PX), 1)
         c.rw = w
         if mark and random.random() < (.18 if road else .12 + .3 * gr) and len(self.parts) < 400:
-            pc = (233, 236, 230) if road else (120, 98, 60)
+            pc = (233, 236, 230) if road else MAP['dust']
             self.parts.append([rx + random.uniform(-5, 5), ry + random.uniform(-5, 5), -c.vx * .1, -c.vy * .1,
                                4, 14 if road else 6, .8, .8, pc, 90 if road else 150])
 
@@ -862,7 +1447,8 @@ class Game:
                 self.last_n = n
                 run = [c for c in self.alive() if c is not self.it]
                 sub = f'run, {run[0].name}!' if len(run) == 1 else 'everybody run!'
-                self.banner(str(n), f'{self.it.name} is IT - {sub}', self.it.col, .9)
+                why = f' ({self.why_it})' if self.why_it and not self.demo and (self.round == 1 or not self.duel) else ''
+                self.banner(str(n), f'{self.it.name} is IT{why} - {sub}', self.it.col, .9)
                 if not self.demo:
                     self.snd.play('beep')
             if self.phase_t <= 0:
@@ -874,6 +1460,7 @@ class Game:
         elif self.phase == 'play':
             was = math.ceil(self.time_left)
             self.time_left -= dt
+            self.score(dt)
             if not self.demo and self.time_left <= 10 and math.ceil(self.time_left) != was and self.time_left > 0:
                 self.snd.play('tick')
             if self.time_left <= 0:
@@ -895,37 +1482,52 @@ class Game:
                 self.ban = None
         al = self.alive()
         for c in al:
-            if self.phase != 'play' or c.frz > 0:
+            if c.slow > 0:
+                c.slow -= dt
+            if self.phase != 'play' or c.frz > 0 or c.ice > 0:
                 c.inp = Inp()
             elif c.ai:
                 self.think(c, self.foe(c), dt)
             else:
                 c.inp = inputs(c)
-            self.step(c, dt)
+            self.step(c, dt * (.45 if c.slow > 0 else 1))
+        if self.phase == 'play':
+            self.step_items(dt)
         for i in range(len(al)):
             a = al[i]
             for j in range(i + 1, len(al)):
                 b = al[j]
                 dx, dy = b.x - a.x, b.y - a.y
-                if abs(dx) > 26 or abs(dy) > 26 or (a.air > 0) != (b.air > 0) or a.ghost > 0 or b.ghost > 0:
+                R = 26 + (9 if a.big > 0 else 0) + (9 if b.big > 0 else 0)
+                if abs(dx) > R or abs(dy) > R or (a.air > 0) != (b.air > 0) or a.ghost > 0 or b.ghost > 0:
                     continue
                 d = math.hypot(dx, dy)
-                if not 0 < d < 26:
+                if not 0 < d < R:
                     continue
-                nx, ny, ov = dx / d, dy / d, (26 - d) / 2
-                a.x -= nx * ov
-                a.y -= ny * ov
-                b.x += nx * ov
-                b.y += ny * ov
+                ma, mb = (5 if a.big > 0 else 1), (5 if b.big > 0 else 1)      # giants barely move
+                ka, kb = 2 * mb / (ma + mb), 2 * ma / (ma + mb)
+                nx, ny, ov = dx / d, dy / d, (R - d) / 2
+                a.x -= nx * ov * ka
+                a.y -= ny * ov * ka
+                b.x += nx * ov * kb
+                b.y += ny * ov * kb
                 rv = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny
                 if rv < 0:
                     jj = -1.4 * rv / 2
-                    a.vx -= nx * jj
-                    a.vy -= ny * jj
-                    b.vx += nx * jj
-                    b.vy += ny * jj
-                if self.phase == 'play' and self.tag_cd <= 0 and self.it.frz <= 0 and self.it in (a, b):
-                    self.do_tag(b if self.it is a else a)
+                    a.vx -= nx * jj * ka
+                    a.vy -= ny * jj * ka
+                    b.vx += nx * jj * kb
+                    b.vy += ny * jj * kb
+                    if rv < -90 and not self.demo:
+                        self.burst((a.x + b.x) / 2, (a.y + b.y) / 2, 6, [WHITE, FIRE[1]], 60, 190, 2, -2, .3)
+                if self.phase == 'play' and self.tag_cd <= 0 and self.it.frz <= 0 and self.it.ice <= 0 and self.it in (a, b):
+                    n = b if self.it is a else a
+                    if n.shield > 0:                      # the bubble takes the tag and throws IT back
+                        self.blocked(n)
+                        self.tag_cd = .5
+                        self.knock(self.it, n.x, n.y, 300, .3)
+                    else:
+                        self.do_tag(n)
         for s in self.spots:
             s[2] -= dt
         for ol in self.oils:
@@ -935,6 +1537,10 @@ class Game:
         for bo in self.bolts:
             bo[2] -= dt
         self.bolts = [b for b in self.bolts if b[2] > 0 and b[0].alive and b[1].alive]
+        for f in self.fxs:
+            f.t += dt
+        self.fxs = [f for f in self.fxs if f.t < f.dur]
+        self.shake = max(0.0, self.shake - self.shake * 7 * dt - 2 * dt)
         for c in al:                                # shocked cars spit sparks
             if c.shock > 0 and random.random() < .3 and len(self.parts) < 400:
                 a, sp = random.uniform(0, 6.3), random.uniform(60, 180)
@@ -948,6 +1554,18 @@ class Game:
             q[4] = max(.5, q[4] + q[5] * dt)
             q[6] -= dt
         self.parts = [q for q in self.parts if q[6] > 0]
+
+
+    def score(self, dt):
+        """Secret danger points: the closer to IT you drive, the faster they come. A frozen IT is worth nothing."""
+        it = self.it
+        for c in self.alive():
+            if c is it:
+                continue
+            c.rtime += dt
+            d = math.hypot(c.x - it.x, c.y - it.y)
+            if d < NEAR and it.frz <= 0 and it.ice <= 0:
+                c.rpts += dt * PT_RATE * min(1.0, (1 - d / NEAR) * 1.12)
 
 
 # ------------------------------------------------------------------ drawing: pixel art + sprite stacking
@@ -1135,23 +1753,206 @@ def tree_art(r_world, seed):
     return stack(layers, 0)
 
 
+def speckle(s, rnd, n, f=(.78, .85, 1.2)):
+    w, h = s.get_size()
+    for _ in range(n):
+        p = rnd.randrange(w), rnd.randrange(h)
+        q = s.get_at(p)
+        if q[3]:
+            s.set_at(p, shade(q, rnd.choice(f)))
+    return s
+
+
+def disc(size, r, col, hi=None):
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    c = size // 2
+    pygame.draw.circle(s, col, (c, c), max(1, int(r)))
+    if hi and r > 2:
+        pygame.draw.circle(s, hi, (c - int(r * .35), c - int(r * .35)), int(r * .45))
+    return s
+
+
+def pine_art(r_world, seed):
+    """Snowy pine: three skirts of needles, each one wide at the bottom, snow on every rim."""
+    rnd = random.Random(seed)
+    R = max(5, int(r_world / PX) + 1)
+    size = 2 * R + 3
+    L = [layer(size, size, [((88, 62, 44), size // 2 - 1, size // 2 - 1, size // 2, size // 2)]) for _ in range(3)]
+    n = 3 * 6
+    for i in range(n):
+        tier, k = divmod(i, 6)
+        rr = max(1, (R - tier * R * .27) * (1 - k * .13))
+        col = mix((22, 62, 58), (52, 110, 88), i / n)
+        s = disc(size, rr, col, mix(col, (150, 200, 180), .25))
+        speckle(s, rnd, int(rr * rr * .5))
+        if k >= 4:
+            s = disc(size, rr, (228, 238, 250), WHITE)
+        L.append(s)
+    L.append(disc(size, 1, WHITE))
+    return stack(L, 0)
+
+
+def cactus_art(r_world, seed):
+    rnd = random.Random(seed)
+    size, c, H_ = 19, 9, rnd.randrange(15, 21)
+    base, hi = (62, 128, 70), (120, 184, 96)
+    a1, a2 = rnd.randrange(5, 8), rnd.randrange(7, 11)
+    L = []
+    for z in range(H_):
+        s = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(s, base if z < H_ - 1 else hi, (c, c), 3 if z < H_ - 2 else 2)
+        s.fill(hi, (c - 2, c - 1, 1, 2))
+        if z % 3 == 1:
+            s.fill((228, 226, 170), (c + 1, c + 2, 1, 1))
+        for side, z0, top in ((-1, a1, H_ - 4), (1, a2, H_ - 2)):
+            if z == z0:
+                s.fill(base, (c - 7 if side < 0 else c + 2, c - 1, 6, 3))
+            elif z0 < z < top:
+                s.fill(base if z < top - 1 else hi, (c - 7 if side < 0 else c + 5, c - 1, 3, 3))
+        L.append(s)
+    if rnd.random() < .4:
+        L.append(layer(size, size, [((240, 110, 150), c - 1, c - 1, c + 1, c + 1)]))
+    return stack(L, 0)
+
+
+def rock_art(r_world, seed, col, glow=None):
+    rnd = random.Random(seed)
+    R = max(5, int(r_world / PX))
+    size = 2 * R + 5
+    c = size // 2
+    pts = [(math.cos(a / 9 * 2 * math.pi) * rnd.uniform(.75, 1.05), math.sin(a / 9 * 2 * math.pi) * rnd.uniform(.7, 1)) for a in range(9)]
+    n = max(5, int(R * .9))
+    L = []
+    for z in range(n):
+        k = 1 - (z / n) ** 2 * .6
+        s = pygame.Surface((size, size), pygame.SRCALPHA)
+        cc = mix(shade(col, .6), shade(col, 1.25), z / (n - 1))
+        pygame.draw.polygon(s, cc, [(c + x * R * k, c + y * R * k) for x, y in pts])
+        speckle(s, rnd, R * 4, (.82, .9, 1.12))
+        if glow and z in (1, 2):
+            sil = pygame.mask.from_surface(s)
+            for x, y in sil.outline()[::2]:
+                s.set_at((x, y), glow)
+        L.append(s)
+    return stack(L, 0)
+
+
+def snag_art(r_world, seed):
+    """A burnt tree: bare trunk and branches."""
+    rnd = random.Random(seed)
+    size, c, n = 23, 11, 20
+    arms = [(rnd.uniform(0, 6.3), rnd.randrange(6, 13)) for _ in range(5)]
+    L = []
+    for z in range(n):
+        col = mix((34, 26, 28), (74, 58, 56), z / n)
+        s = disc(size, 2 if z < 9 else 1, col)
+        for a, z0 in arms:
+            k = z - z0
+            if 0 <= k < 7:
+                x, y = c + math.cos(a) * (2 + k), c + math.sin(a) * (2 + k)
+                s.fill(col, (int(x), int(y), 2, 1))
+        if z == 1:
+            s.fill((255, 130, 50), (c - 2, c + 1, 4, 1))
+        L.append(s)
+    return stack(L, 0)
+
+
+NEON = [(255, 70, 170), (60, 220, 255), (255, 190, 60), (150, 110, 255), (90, 255, 170)]
+
+
+def building_art(hx, hy, tall, seed):
+    rnd = random.Random(seed)
+    w, h = int(2 * hx / PX) + 3, int(2 * hy / PX) + 3
+    wall = rnd.choice([(74, 70, 104), (92, 74, 98), (62, 82, 112), (104, 84, 88), (70, 88, 96)])
+    neon = rnd.choice(NEON)
+    lit = [(255, 226, 140), (255, 200, 110), (150, 220, 255)]
+    L = []
+    for z in range(tall):
+        s = layer(w, h, [(shade(wall, .72 + .28 * z / tall), 0, 0, w - 1, h - 1)])
+        if z % 4 in (1, 2) and 0 < z < tall - 2:              # rows of windows on the wall facing us
+            wr = random.Random(seed * 31 + z // 4)
+            for x in range(2, w - 2, 3):
+                c = wr.choice(lit) if wr.random() < .62 else shade(wall, .45)
+                s.fill(c, (x, h - 1, 2, 1))
+        if z == tall - 2:
+            pygame.draw.rect(s, neon, s.get_rect(), 1)
+        L.append(s)
+    roof = shade(wall, 1.12)
+    L.append(layer(w, h, [(shade(wall, 1.4), 0, 0, w - 1, h - 1), (roof, 1, 1, w - 2, h - 2)]))
+    ax, ay = rnd.randrange(2, max(3, w - 9)), rnd.randrange(2, max(3, h - 7))
+    for z in range(4):                                        # air con box and an aerial
+        L.append(layer(w, h, [(shade(roof, .8 if z < 3 else 1.25), ax, ay, min(w - 2, ax + 5), min(h - 2, ay + 3))]))
+    for z in range(5):
+        L.append(layer(w, h, [((150, 150, 170) if z < 4 else (255, 60, 60), w - 4, 2, w - 4, 2)]))
+    return stack(L, 0)
+
+
+def container_art(hx, hy, tall, seed):
+    rnd = random.Random(seed)
+    w, h = int(2 * hx / PX) + 3, int(2 * hy / PX) + 3
+    cols = [(196, 74, 58), (58, 112, 176), (70, 146, 92), (222, 164, 58), (150, 150, 156)]
+    L = []
+    for box_ in range(2 if tall > 9 else 1):
+        col = rnd.choice(cols)
+        for z in range(7):
+            s = layer(w, h, [(shade(col, .8), 0, 0, w - 1, h - 1)])
+            for x in range(0, w, 2):
+                s.fill(shade(col, .62), (x, h - 1, 1, 1))
+            if z in (0, 6):
+                s = layer(w, h, [(shade(col, .5 if z == 0 else 1.0), 0, 0, w - 1, h - 1)])
+            if z == 6:
+                if w > h:
+                    for x in range(1, w - 1, 2):
+                        s.fill(shade(col, 1.18), (x, 1, 1, h - 2))
+                else:
+                    for y in range(1, h - 1, 2):
+                        s.fill(shade(col, 1.18), (1, y, w - 2, 1))
+            L.append(s)
+    return stack(L, 0)
+
+
+def deco_art(d, seed):
+    x, y, hx, hy, r, kind, tall = d
+    if kind == 'tree':
+        return tree_art(tall, seed)
+    if kind == 'pine':
+        return pine_art(tall, seed)
+    if kind == 'cactus':
+        return cactus_art(tall, seed)
+    if kind == 'rock':
+        hot = MAP['pattern'] == 'lava'
+        return rock_art(tall, seed, (92, 74, 76) if hot else (176, 138, 98), (255, 120, 40) if hot else None)
+    if kind == 'snag':
+        return snag_art(tall, seed)
+    return (building_art if kind == 'building' else container_art)(hx, hy, tall, seed)
+
+
+def rocket_frames():
+    r, w, k = (225, 60, 50), (240, 240, 240), (70, 70, 80)
+    L = [layer(11, 7, [(k, 0, 0, 2, 6), (r, 1, 2, 8, 4)]), layer(11, 7, [(w, 1, 1, 8, 5), (r, 8, 2, 10, 4), (k, 0, 2, 0, 4)]),
+         layer(11, 7, [(w, 1, 2, 8, 4), (r, 9, 3, 9, 3), (r, 0, 3, 2, 3)]), layer(11, 7, [(r, 0, 3, 2, 3), (w, 3, 3, 7, 3)])]
+    return [stack(L, k_ * 360 / 32) for k_ in range(32)]
+
+
 QMARK = ['.........', '...###...', '..#...#..', '......#..', '.....#...', '....#....', '.........', '....#....', '.........']
+CRATE_COLS = [(245, 176, 40), (240, 96, 80), (200, 100, 240), (70, 160, 250), (70, 210, 130)]
 
 
-def crate_frames():
-    gold, band, light, edge = (232, 170, 40), (196, 132, 26), (255, 214, 96), (112, 64, 12)
+def crate_frames(gold):
+    band, light, edge, ink = shade(gold, .78), mix(gold, WHITE, .5), shade(gold, .45), shade(gold, .3)
     Ls = []
-    for i in range(8):
-        if i in (0, 7):
-            s = layer(9, 9, [(edge, 0, 0, 8, 8), (light if i == 7 else gold, 1, 1, 7, 7)])
-            if i == 7:
+    for i in range(10):
+        if i in (0, 9):
+            s = layer(11, 11, [(edge, 0, 0, 10, 10), (light if i == 9 else gold, 1, 1, 9, 9)])
+            if i == 9:
                 for y, row in enumerate(QMARK):
                     for x, ch in enumerate(row):
                         if ch == '#':
-                            s.set_at((x, y), (96, 52, 0))
+                            s.set_at((x + 1, y + 1), ink)
         else:
-            c = band if i in (3, 4) else gold
-            s = layer(9, 9, [(c, 0, 0, 8, 8), (edge, 0, 0, 0, 0), (edge, 8, 0, 8, 0), (edge, 0, 8, 0, 8), (edge, 8, 8, 8, 8)])
+            s = layer(11, 11, [(WHITE if i in (4, 5) else band if i < 4 else gold, 0, 0, 10, 10)] +
+                      [(edge, x, y, x, y) for x in (0, 10) for y in (0, 10)] +
+                      [(light, x, y, x, y) for x, y in ((5, 0), (5, 10), (0, 5), (10, 5))])
         Ls.append(s)
     return [stack(Ls, k * 360 / 32) for k in range(32)]
 
@@ -1205,7 +2006,8 @@ def ramp_art(deg):
 
 
 def build_bg():
-    """Pixel-art ground at 640x400: dithered grass that gets darker and clumpier away from the road."""
+    """Pixel-art ground of the current map at 640x400: dithered, darker and rougher away from the road."""
+    m = MAP
     ys = (np.arange(LH) + .5) * PX / FC - .5
     xs = (np.arange(LW) + .5) * PX / FC - .5
     y0 = np.clip(np.floor(ys).astype(int), 0, FH - 1)
@@ -1221,44 +2023,123 @@ def build_bg():
     th = BAYER[Y % 4, X % 4]
     rng = np.random.default_rng(3)
     noise = rng.random((LH, LW))
-    gpal = np.array([(86, 156, 72), (70, 136, 62), (54, 114, 52), (40, 94, 44), (30, 76, 37)], float)
-    stripe = ((X + Y // 2) // 12) % 2
-    gv = R * 3.3 + stripe * .7 * (1 - R) + (th - .5) * .9 + (noise - .5) * .5
-    grass = gpal[np.clip(np.floor(gv + .2).astype(int), 0, 4)]
-    apal = np.array([(72, 74, 80), (63, 65, 71), (55, 57, 63)], float)
+    gpal = np.array(m['ground'], float)
+    pat = m['pattern']
+    if pat == 'mow':
+        stripe = ((X + Y // 2) // 12) % 2
+    elif pat in ('dune', 'drift'):
+        stripe = (np.sin((Y + 5 * np.sin(X / 19) + 3 * np.sin(X / 7 + Y / 23)) / (4.2 if pat == 'dune' else 6.5)) > .35) * 1.0
+    elif pat == 'dirt':
+        stripe = (np.sin(X / 31 + np.sin(Y / 17) * 2) + np.sin(Y / 23 + np.sin(X / 29) * 2) > .5) * 1.0
+    else:
+        stripe = np.zeros((LH, LW))
+    k = 1 if pat in ('dune', 'drift') else 1 - R
+    gv = R * 3.3 + stripe * .7 * k + (th - .5) * .9 + (noise - .5) * (.2 if pat in ('tiles', 'drift') else .5)
+    ground = gpal[np.clip(np.floor(gv + .2).astype(int), 0, 4)]
+    if pat == 'tiles':                                                # paving slabs, a few of them odd
+        odd = np.random.default_rng(5).random((LH // 8 + 1, LW // 8 + 1))[Y // 8, X // 8]
+        ground = ground * np.where(odd > .85, 1.14, np.where(odd < .1, .88, 1))[..., None]
+        ground[(X % 8 == 0) | (Y % 8 == 0)] *= .84
+    if pat == 'lava':
+        n = np.sin(X / 13 + np.sin(Y / 19) * 1.5) + np.sin(Y / 11 + np.sin(X / 23) * 1.7) + np.sin((X + Y) / 17)
+        heat = n * .5 + (R - .75) * 2.2 + (th - .5) * .12
+        hot = R > .4
+        for lim, c in ((.55, (120, 44, 34)), (.72, (206, 66, 30)), (.9, (250, 132, 40)), (1.3, (255, 206, 84))):
+            ground[hot & (heat > lim)] = c
+        lava = hot & (heat > .72)
+    else:
+        lava = np.zeros((LH, LW), bool)
+    apal = np.array(m['road'], float)
     av = 1 + (th - .5) * .8 + (noise - .5) * 1.1 + np.clip((D - (HW - 8)) / 8, 0, 1) * .8
+    if pat == 'drift':                                                # shiny streaks of ice
+        av -= (np.sin((X + Y * 2) / 9 + np.sin(X / 13) * 2) > .86) * 1.6
     road = apal[np.clip(np.floor(av).astype(int), 0, 2)]
-    img = np.where((D < HW)[..., None], road, grass)
-    img[(D < HW) & (D > HW - 2.6)] = (42, 44, 48)                    # 1-pixel road edge
-    tr = random.Random(11)                                            # grass tufts in the thick stuff
-    for _ in range(5000):
-        tx, ty = tr.randrange(1, LW - 2), tr.randrange(2, LH - 1)
-        g = R[ty, tx]
-        if g < .3 or tr.random() > g ** 1.4:
-            continue
-        img[ty, tx] = (24, 60, 30)
-        img[ty - 1, tx - 1] = img[ty - 1, tx + 1] = (96, 164, 76) if tr.random() < .6 else (70, 136, 62)
-    bg = pygame.surfarray.make_surface(img.astype(np.uint8).transpose(1, 0, 2))
+    img = np.where((D < HW)[..., None], road, ground)
+    img[(D < HW) & (D > HW - 2.6)] = m['edge']                        # 1-pixel road edge
+    if pat == 'tiles':
+        img[(D >= HW) & (D < HW + 2.4)] = (112, 114, 136)              # kerb stones
+    if pat == 'lava':
+        img[(D < HW - 2.6) & (D > HW - 5) & ((X + Y) % 3 == 0)] = (120, 56, 44)
+    if m['tuft']:
+        dark, hi, lo = m['tuft']
+        tr = random.Random(11)                                        # tufts, pebbles, cracks in the thick stuff
+        for _ in range(5000 if pat == 'mow' else 2200):
+            tx, ty = tr.randrange(1, LW - 2), tr.randrange(2, LH - 1)
+            g = R[ty, tx]
+            if g < .3 or lava[ty, tx] or tr.random() > g ** 1.4:
+                continue
+            img[ty, tx] = dark
+            img[ty - 1, tx - 1] = img[ty - 1, tx + 1] = hi if tr.random() < .6 else lo
+    bg = pygame.surfarray.make_surface(np.clip(img, 0, 255).astype(np.uint8).transpose(1, 0, 2))
+    if pat == 'drift':                                                # the frozen pond in the middle
+        pygame.draw.ellipse(bg, (120, 150, 190), (280, 184, 80, 40))
+        pygame.draw.ellipse(bg, (168, 206, 236), (282, 185, 76, 36))
+        pygame.draw.ellipse(bg, (196, 226, 246), (288, 188, 50, 20))
+        for a, b in (((296, 206), (316, 198)), ((316, 198), (330, 210)), ((330, 210), (346, 204)), ((318, 214), (330, 210))):
+            pygame.draw.line(bg, (232, 246, 255), a, b)
     for L in LINES:                                                   # dashed centre lines
         s = 0.0
         for (ax, ay), (bx, by) in zip(L, L[1:]):
             seg = math.hypot(bx - ax, by - ay)
             if seg and s % 40 < 18:
-                pygame.draw.line(bg, (178, 180, 172), (ax / PX, ay / PX), (bx / PX, by / PX), 1)
+                pygame.draw.line(bg, m['dash'], (ax / PX, ay / PX), (bx / PX, by / PX), 1)
             s += seg
     for rx, ry, ra in RAMPS:
         img_, ax, ay, sh = ramp_art(-math.degrees(ra))
         bg.blit(sh, sh.get_rect(center=(rx / PX + 3, ry / PX + 3)))
         bg.blit(img_, (round(rx / PX - ax), round(ry / PX - ay)))
     shadows = pygame.Surface((LW, LH), pygame.SRCALPHA)
-    trees = []
-    for i, (x, y, r) in enumerate(TREES):
-        art, ax, ay = tree_art(r, i)
-        R_ = r / PX
-        pygame.draw.ellipse(shadows, (0, 0, 0, 70), (x / PX - R_ * .7 + 3, y / PX - R_ * .45 + 2, R_ * 2, R_ * 1.1))
-        trees.append((art, ax, ay, x / PX, y / PX, y))
+    deco = []
+    for i, d in enumerate(DECO):
+        x, y, hx, hy, r, kind, tall = d
+        art, ax, ay = deco_art(d, i)
+        if hx:
+            k = tall // 2
+            pygame.draw.polygon(shadows, (0, 0, 0, 80), [((x - hx) / PX, (y + hy) / PX + 2), ((x + hx) / PX + 2, (y + hy) / PX + 2),
+                                                         ((x + hx) / PX + 2 + k, (y + hy) / PX + 2 - k // 2), ((x + hx) / PX + 2 + k, (y - hy) / PX)])
+        else:
+            R_ = tall / PX * (.6 if kind in ('cactus', 'snag') else 1)
+            pygame.draw.ellipse(shadows, (0, 0, 0, 70), (x / PX - R_ * .7 + 3, y / PX - R_ * .45 + 2, R_ * 2, R_ * 1.1))
+        deco.append((art, ax, ay, x / PX, y / PX, y + hy))
     bg.blit(shadows, (0, 0))
-    return bg, trees
+    return bg, deco
+
+
+def map_thumb(i, w=160, h=100):
+    """A tiny picture of a map for the pick screen."""
+    m = MAPS[i]
+    s = pygame.Surface((w, h))
+    g = m['ground']
+    for y in range(h):
+        for x in range(w):
+            s.set_at((x, y), g[1] if BAYER[y % 4, x % 4] < .5 else g[2])
+    rnd = random.Random(i)
+    k = w / W
+    lines = m['roads']()
+    if m['pattern'] == 'lava':
+        for _ in range(26):
+            p = (rnd.randrange(w), rnd.randrange(h))
+            pygame.draw.circle(s, (206, 66, 30), p, 5)
+            pygame.draw.circle(s, (255, 160, 60), p, 3)
+    col = dict(tree=(40, 104, 48), cactus=(62, 128, 70), pine=(40, 96, 84), building=(104, 92, 140), rock=(58, 44, 48),
+               container=(196, 84, 62))[m['deco']]
+    for _ in range(60):
+        x, y = rnd.randrange(w), rnd.randrange(h)
+        if m['deco'] in ('building', 'container'):
+            s.fill(shade(col, .6), (x, y, 9, 7))
+            s.fill(col if rnd.random() < .6 else shade(col, 1.3), (x, y - 2, 9, 6))
+        else:
+            pygame.draw.circle(s, shade(col, .7), (x, y + 1), 3)
+            pygame.draw.circle(s, col, (x, y), 2)
+    for c, r in ((m['edge'], 6.4), (m['road'][1], 5.2)):
+        for L in lines:
+            for p in even(L, 12):
+                pygame.draw.circle(s, c, (p[0] * k, p[1] * k), r)
+    for L in lines:
+        for n, p in enumerate(even(L, 16)):
+            if n % 3 == 0:
+                s.set_at((int(p[0] * k), int(p[1] * k)), m['dash'])
+    return s
 
 
 def jag(p0, p1, rough, depth=5):
@@ -1278,43 +2159,101 @@ def jag(p0, p1, rough, depth=5):
 ZAP_GLOW, ZAP_MID, ZAP_CORE = (70, 150, 255), (170, 215, 255), (255, 255, 255)
 
 
-def draw_icon(surf, kind, cx, cy, s=1.0):
+def draw_icon(kind):
+    """One 16x16 pixel-art item icon with an outline."""
+    s = pygame.Surface((16, 16), pygame.SRCALPHA)
+    P, C, E, L, F = pygame.draw.polygon, pygame.draw.circle, pygame.draw.ellipse, pygame.draw.line, s.fill
+    col = ITEM[kind][1]
     if kind == 'nitro':
-        pygame.draw.polygon(surf, (255, 122, 46), [(cx - 9 * s, cy + 8 * s), (cx, cy - 11 * s), (cx + 9 * s, cy + 8 * s)])
-        pygame.draw.polygon(surf, YEL, [(cx - 4 * s, cy + 8 * s), (cx, cy - 3 * s), (cx + 4 * s, cy + 8 * s)])
-    elif kind == 'oil':
-        pygame.draw.circle(surf, (20, 20, 24), (cx, cy + 3 * s), 8 * s)
-        pygame.draw.polygon(surf, (20, 20, 24), [(cx - 6 * s, cy), (cx, cy - 11 * s), (cx + 6 * s, cy)])
-        pygame.draw.circle(surf, (120, 120, 160), (cx - 3 * s, cy + 1 * s), 2 * s)
-    elif kind == 'ghost':
-        pygame.draw.circle(surf, (240, 244, 255), (cx, cy - 2 * s), 8 * s)
-        pygame.draw.rect(surf, (240, 244, 255), (cx - 8 * s, cy - 2 * s, 16 * s, 11 * s))
-        for e in (-3, 3):
-            pygame.draw.circle(surf, (30, 30, 40), (cx + e * s, cy - 3 * s), 2 * s)
-    elif kind == 'shock':
-        pygame.draw.polygon(surf, YEL, [(cx + 2 * s, cy - 11 * s), (cx - 6 * s, cy + 1 * s), (cx, cy + 1 * s),
-                                        (cx - 2 * s, cy + 11 * s), (cx + 6 * s, cy - 2 * s), (cx, cy - 2 * s)])
+        P(s, (225, 70, 40), [(2, 10), (4, 5), (6, 7), (8, 0), (11, 6), (13, 4), (13, 11), (10, 14), (5, 14)])
+        P(s, (255, 150, 50), [(4, 11), (6, 8), (8, 4), (10, 8), (12, 8), (11, 12), (9, 14), (6, 14)])
+        P(s, (255, 236, 150), [(6, 12), (8, 8), (10, 12), (8, 14)])
     elif kind == 'spring':
-        pts = [(cx + (7 if k % 2 else -7) * s, cy + (9 - k * 3) * s) for k in range(7)]
-        pygame.draw.lines(surf, (120, 230, 120), False, pts, max(2, int(3 * s)))
+        F((90, 96, 110), (2, 13, 12, 2))
+        F((200, 206, 216), (2, 1, 12, 2))
+        for y in range(4, 13, 3):
+            L(s, (70, 190, 90), (3, y + 1), (12, y - 1), 2)
+            L(s, (160, 250, 150), (4, y), (11, y - 1))
+    elif kind == 'shock':
+        P(s, (70, 140, 255), [(9, 0), (3, 8), (7, 8), (5, 15), (13, 6), (9, 6), (12, 0)])
+        P(s, (190, 226, 255), [(9, 1), (5, 7), (8, 7), (7, 12), (11, 7), (8, 7), (10, 1)])
+    elif kind == 'oil':
+        E(s, (34, 32, 46), (1, 9, 14, 6))
+        P(s, (34, 32, 46), [(8, 0), (3, 7), (4, 11), (12, 11), (13, 7)])
+        C(s, (34, 32, 46), (8, 8), 5)
+        F((150, 130, 200), (5, 7, 2, 3))
+        F((96, 88, 140), (4, 12, 6, 1))
+    elif kind == 'ghost':
+        C(s, (236, 240, 255), (8, 7), 6)
+        F((236, 240, 255), (2, 7, 13, 6))
+        for x in (2, 6, 10):
+            F((236, 240, 255), (x, 13, 3, 2))
+        F((186, 194, 230), (12, 6, 2, 7))
+        F((40, 40, 70), (5, 5, 2, 3))
+        F((40, 40, 70), (9, 5, 2, 3))
+    elif kind == 'rocket':
+        P(s, (235, 235, 240), [(12, 2), (14, 1), (13, 4), (7, 11), (4, 8)])
+        P(s, (225, 60, 50), [(14, 0), (10, 2), (13, 5), (15, 1)])
+        P(s, (225, 60, 50), [(6, 6), (2, 7), (4, 9)])
+        P(s, (225, 60, 50), [(9, 10), (8, 13), (6, 11)])
+        P(s, (255, 170, 60), [(4, 9), (0, 15), (6, 12)])
+        F((90, 180, 240), (9, 4, 2, 2))
+    elif kind == 'blast':
+        C(s, (200, 130, 40), (8, 8), 7, 1)
+        C(s, (255, 215, 90), (8, 8), 5, 2)
+        C(s, WHITE, (8, 8), 2)
+        for a in range(4):
+            F((255, 240, 180), [(7, 0, 2, 2), (7, 14, 2, 2), (0, 7, 2, 2), (14, 7, 2, 2)][a])
+    elif kind == 'shield':
+        P(s, (40, 130, 190), [(8, 0), (14, 2), (13, 9), (8, 15), (2, 9), (1, 2)])
+        P(s, (90, 220, 255), [(8, 2), (12, 4), (11, 9), (8, 12), (4, 9), (3, 4)])
+        P(s, (210, 250, 255), [(8, 2), (8, 12), (4, 9), (3, 4)])
+    elif kind == 'magnet':
+        for x in (2, 10):
+            F((230, 60, 70), (x, 4, 4, 8))
+            F((235, 240, 245), (x, 11, 4, 4))
+        C(s, (230, 60, 70), (8, 6), 6, 4, draw_top_left=True, draw_top_right=True)
+        F((255, 140, 140), (3, 4, 1, 6))
+    elif kind == 'swap':
+        P(s, (200, 120, 255), [(1, 5), (9, 5), (9, 2), (15, 6), (9, 9), (9, 7), (1, 7)])
+        P(s, (255, 190, 90), [(15, 11), (7, 11), (7, 14), (1, 11), (1, 10), (7, 7), (7, 9), (15, 9)])
+    elif kind == 'freeze':
+        for a in range(3):
+            dx, dy = math.cos(a * math.pi / 3 + math.pi / 2) * 7, math.sin(a * math.pi / 3 + math.pi / 2) * 7
+            L(s, (110, 200, 250), (8 - dx, 8 - dy), (8 + dx, 8 + dy), 2)
+            L(s, (226, 248, 255), (8 - dx * .7, 8 - dy * .7), (8 + dx * .7, 8 + dy * .7))
+        C(s, WHITE, (8, 8), 2)
+    elif kind == 'giant':
+        P(s, (255, 170, 70), [(8, 0), (14, 7), (10, 7), (10, 15), (5, 15), (5, 7), (1, 7)])
+        P(s, (255, 224, 150), [(8, 2), (8, 14), (6, 14), (6, 6), (4, 6)])
+    elif kind == 'slow':
+        C(s, (120, 70, 190), (8, 8), 7)
+        C(s, (236, 226, 255), (8, 8), 5)
+        L(s, (60, 40, 100), (8, 8), (8, 4))
+        L(s, (60, 40, 100), (8, 8), (11, 9))
+        F((180, 110, 255), (7, 0, 3, 2))
+    elif kind == 'tornado':
+        for y, (x0, w) in enumerate([(1, 14), (1, 14), (3, 11), (3, 10), (5, 8), (6, 6), (6, 5), (8, 3)]):
+            F((214, 224, 232) if y % 2 == 0 else (136, 150, 164), (x0, y * 2, w, 2))
+    return outlined(s, (176, 158, 228) if kind == 'oil' else shade(col, .28))
 
 
 _ICON = {}
 
 
-def icon(surf, kind, cx, cy, s=1.0):
-    """Item icon snapped to the art grid."""
-    key = (kind, s)
+def icon(surf, kind, cx, cy, k=PX):
+    """Item icon, k screen pixels per art pixel."""
+    key = (kind, k)
     if key not in _ICON:
-        big = pygame.Surface((32, 32), pygame.SRCALPHA)
-        draw_icon(big, kind, 16, 16, s * 1.1)
-        _ICON[key] = pygame.transform.scale(pygame.transform.scale(big, (16, 16)), (32, 32))
+        s = draw_icon(kind)
+        _ICON[key] = pygame.transform.scale(s, (s.get_width() * k, s.get_height() * k))
     img = _ICON[key]
     surf.blit(img, img.get_rect(center=(cx, cy)))
 
 
 # ------------------------------------------------------------------ app
 B = pygame
+RES_TIME = 5.0       # how long the bars take to climb
 
 
 class App:
@@ -1326,21 +2265,29 @@ class App:
         self.promo = cc_promo.Promo(corner='topright')
         self.snd = Sound()
         self.pads = Pads()
-        self.bg, self.trees = build_bg()
-        self.arts = {}
-        self.crates = crate_frames()
+        self.arts, self.cache, self.bgs = {}, {}, {}
+        self.crates = [crate_frames(c) for c in CRATE_COLS]
+        self.rocket = rocket_frames()
+        self.set_map(0)
         self.low = pygame.Surface((LW, LH))
         self.fx = pygame.Surface((LW, LH), pygame.SRCALPHA)
         self.g = Game(self.snd)
         self.g.rumble = self.rumble_car
         self.state, self.sel, self.opt_rects, self.btns = 'title', 0, [], []
         self.slots, self.skill = [], 'normal'
+        self.res_t, self.pick = 0.0, None
         self.stick = {}
         self.running = True
 
     def rumble_car(self, c, lo, hi, ms):
         if c.ctrl[0] == 'pad':
             self.pads.rumble(c.ctrl[1], lo, hi, ms)
+
+    def set_map(self, i):
+        load_map(i)
+        if i not in self.bgs:
+            self.bgs[i] = build_bg()
+        self.bg, self.deco = self.bgs[i]
 
     # ---- screens
     def options(self):
@@ -1350,7 +2297,7 @@ class App:
             return [('Resume', self.resume), ('Restart match', self.start), ('Back to lobby', self.to_lobby),
                     ('Main menu', self.to_title)]
         if self.state == 'over':
-            return [('Rematch', self.start), ('Back to lobby', self.to_lobby), ('Main menu', self.to_title)]
+            return [('Next game', self.to_pick), ('Back to lobby', self.to_lobby), ('Main menu', self.to_title)]
         return []
 
     def start(self):
@@ -1362,11 +2309,53 @@ class App:
     def resume(self):
         self.state = 'game'
 
+    def lowest(self):
+        """Whoever stayed out of trouble the most: IT at the start of the next game."""
+        return min(self.g.cars, key=lambda c: (c.pts, -c.i))
+
+    def to_pick(self):
+        """The winner chooses the next map, then a power-up to start with. CPU winners choose for themselves."""
+        self.state = 'pick'
+        self.pick = {'stage': 'map', 'sel': MAPI, 't': 0.0, 'hop': .5, 'who': self.g.winner or self.g.cars[0], 'map': MAPI}
+
+    def pick_move(self, dx, dy):
+        p = self.pick
+        n, cols = (len(MAPS), 3) if p['stage'] == 'map' else (len(ITEMS), 7)
+        row, col = divmod(p['sel'], cols)
+        p['sel'] = min(n - 1, (row + dy) % math.ceil(n / cols) * cols + (col + dx) % cols)
+        self.snd.play('tick')
+
+    def pick_ok(self):
+        p = self.pick
+        self.snd.play('join')
+        if p['stage'] == 'map':
+            p.update(stage='item', map=p['sel'], sel=0, t=0.0, hop=.4)
+            return
+        seats = len(self.slots)
+        self.prune()
+        low_, win = self.lowest().i, p['who'].i
+        same = len(self.slots) == seats == len(self.g.cars)
+        self.set_map(p['map'])
+        if len(self.slots) < 2:
+            self.to_lobby()
+            return
+        self.g.start_match(self.slots, self.skill, low_ if same else None, (win, ITEMS[p['sel']]) if same else None)
+        self.state, self.sel, self.pick = 'game', 0, None
+
+    def pick_owner(self, kind, key=None):
+        """May this device choose? Only the winner's, unless the winner's controller is gone."""
+        c = self.pick['who']
+        if c.ai:
+            return False
+        if c.ctrl[0] == 'pad' and c.ctrl[1] not in self.pads.pads:
+            return True
+        return c.ctrl[0] == kind and (key is None or c.ctrl[1] == key)
+
     def to_lobby(self):
         if not self.g.demo:
             self.g.start_demo()
         self.prune()
-        self.state = 'lobby'
+        self.state, self.pick = 'lobby', None
 
     def to_title(self):
         if not self.g.demo:
@@ -1408,6 +2397,11 @@ class App:
                 return True
         return False
 
+    def cycle_map(self):
+        self.set_map((MAPI + 1) % len(MAPS))
+        self.g.start_demo()
+        self.snd.play('tick')
+
     def cycle_skill(self):
         self.skill = SKILLS[(SKILLS.index(self.skill) + 1) % len(SKILLS)]
 
@@ -1441,6 +2435,13 @@ class App:
                 self.to_title()
             elif act == 'ok':
                 self.start()
+            return
+        if self.state == 'pick':
+            if act == 'back':
+                self.state = 'over'
+            return
+        if self.state == 'over' and self.res_t < RES_TIME:
+            self.res_t = RES_TIME                      # skip the show
             return
         opts = self.options()
         if not opts:
@@ -1491,14 +2492,30 @@ class App:
                 self.remove_cpu()
             elif k == B.K_TAB:
                 self.cycle_skill()
+            elif k == B.K_n:
+                self.cycle_map()
             elif k == B.K_SPACE:
                 self.start()
             elif k == B.K_ESCAPE:
                 self.to_title()
+        elif st == 'pick':
+            if k == B.K_ESCAPE:
+                self.menu_act('back')
+                return
+            c = self.pick['who']
+            m = KB[c.ctrl[1] if c.ctrl[0] == 'kb' else 'Arrows']
+            if not self.pick_owner('kb'):
+                return
+            for n, d in (('l', (-1, 0)), ('r', (1, 0)), ('u', (0, -1)), ('d', (0, 1))):
+                if k in m[n]:
+                    self.pick_move(*d)
+                    return
+            if k in m['use'] or k in (B.K_RETURN, B.K_KP_ENTER, B.K_SPACE):
+                self.pick_ok()
         else:
-            if k in (B.K_UP, B.K_w, B.K_i, B.K_t):
+            if k in (B.K_UP, B.K_w, B.K_i, B.K_t) or st == 'over' and k in (B.K_LEFT, B.K_a, B.K_j, B.K_f):
                 self.menu_act('up')
-            elif k in (B.K_DOWN, B.K_s, B.K_k, B.K_g):
+            elif k in (B.K_DOWN, B.K_s, B.K_k, B.K_g) or st == 'over' and k in (B.K_RIGHT, B.K_d, B.K_l, B.K_h):
                 self.menu_act('down')
             elif k in (B.K_RETURN, B.K_KP_ENTER, B.K_SPACE):
                 self.menu_act('ok')
@@ -1521,14 +2538,27 @@ class App:
                 self.join(('pad', iid))
             elif b == B.CONTROLLER_BUTTON_B:
                 self.leave(('pad', iid))
+            elif b == B.CONTROLLER_BUTTON_X:
+                self.cycle_map()
             elif b == B.CONTROLLER_BUTTON_START:
                 self.start()
             elif b == B.CONTROLLER_BUTTON_BACK:
                 self.to_title()
+        elif st == 'pick':
+            if not self.pick_owner('pad', iid):
+                return
+            d = {B.CONTROLLER_BUTTON_DPAD_LEFT: (-1, 0), B.CONTROLLER_BUTTON_DPAD_RIGHT: (1, 0),
+                 B.CONTROLLER_BUTTON_DPAD_UP: (0, -1), B.CONTROLLER_BUTTON_DPAD_DOWN: (0, 1)}.get(b)
+            if d:
+                self.pick_move(*d)
+            elif b in (B.CONTROLLER_BUTTON_A, B.CONTROLLER_BUTTON_START):
+                self.pick_ok()
+            elif b == B.CONTROLLER_BUTTON_B:
+                self.menu_act('back')
         else:
-            if b == B.CONTROLLER_BUTTON_DPAD_UP:
+            if b in (B.CONTROLLER_BUTTON_DPAD_UP, B.CONTROLLER_BUTTON_DPAD_LEFT):
                 self.menu_act('up', True)
-            elif b == B.CONTROLLER_BUTTON_DPAD_DOWN:
+            elif b in (B.CONTROLLER_BUTTON_DPAD_DOWN, B.CONTROLLER_BUTTON_DPAD_RIGHT):
                 self.menu_act('down', True)
             elif b == B.CONTROLLER_BUTTON_A:
                 self.menu_act('ok', True)
@@ -1552,24 +2582,38 @@ class App:
             self.key(e.key)
         elif t == getattr(pygame, 'CONTROLLERBUTTONDOWN', -1):
             self.pad_button(e.instance_id, e.button)
-        elif t == getattr(pygame, 'CONTROLLERAXISMOTION', -1) and self.state in ('title', 'paused', 'over'):
-            if e.axis == pygame.CONTROLLER_AXIS_LEFTY:
-                v = e.value / 32767
+        elif t == getattr(pygame, 'CONTROLLERAXISMOTION', -1) and self.state in ('title', 'paused', 'over', 'pick'):
+            if e.axis in (pygame.CONTROLLER_AXIS_LEFTX, pygame.CONTROLLER_AXIS_LEFTY):
+                v, k = e.value / 32767, (e.instance_id, e.axis)
                 d = -1 if v < -.6 else 1 if v > .6 else 0
-                if d and self.stick.get(e.instance_id, 0) != d:
-                    self.stick[e.instance_id] = d
-                    self.menu_act('up' if d < 0 else 'down', True)
+                side = e.axis == pygame.CONTROLLER_AXIS_LEFTX
+                if d and self.stick.get(k, 0) != d:
+                    self.stick[k] = d
+                    if self.state == 'pick':
+                        if self.pick_owner('pad', e.instance_id):
+                            self.pick_move(*((d, 0) if side else (0, d)))
+                    elif not side or self.state == 'over':
+                        self.menu_act('up' if d < 0 else 'down', True)
                 elif abs(v) < .3:
-                    self.stick[e.instance_id] = 0
-        elif t == pygame.MOUSEMOTION and self.state in ('title', 'paused', 'over'):
+                    self.stick[k] = 0
+        elif t == pygame.MOUSEMOTION and self.state in ('title', 'paused', 'over', 'pick'):
             for i, r in enumerate(self.opt_rects):
                 if r.collidepoint(e.pos):
-                    self.sel = i
+                    if self.state != 'pick':
+                        self.sel = i
+                    elif not self.pick['who'].ai:
+                        self.pick['sel'] = i
         elif t == pygame.MOUSEBUTTONDOWN and e.button == 1:
-            if self.state in ('title', 'paused', 'over'):
+            if self.state == 'over' and self.res_t < RES_TIME:
+                self.res_t = RES_TIME
+            elif self.state in ('title', 'paused', 'over', 'pick'):
                 for i, r in enumerate(self.opt_rects):
                     if r.collidepoint(e.pos):
-                        self.options()[i][1]()
+                        if self.state != 'pick':
+                            self.options()[i][1]()
+                        elif not self.pick['who'].ai:
+                            self.pick['sel'] = i
+                            self.pick_ok()
                         return
             elif self.state == 'lobby':
                 for r, fn in self.btns:
@@ -1578,10 +2622,37 @@ class App:
                         return
 
     def tick(self, dt):
-        if self.state != 'paused':
+        if self.state == 'pick':
+            self.think_pick(dt)
+        elif self.state != 'paused':
             self.g.update(dt, self.inputs)
             if self.state == 'game' and self.g.phase == 'over':
-                self.state, self.sel = 'over', 0
+                self.state, self.sel, self.res_t = 'over', 0, 0.0
+            elif self.state == 'over':
+                was, self.res_t = self.res_t, self.res_t + dt
+                if was < RES_TIME:                     # a note that climbs with the bars
+                    k = int(24 * (1 - (1 - min(1, self.res_t / RES_TIME)) ** 1.7))
+                    if k != int(24 * (1 - (1 - was / RES_TIME) ** 1.7)):
+                        self.snd.play(f'bar{min(23, k)}')
+                    if self.res_t >= RES_TIME:
+                        self.snd.play('crown')
+
+    def think_pick(self, dt):
+        p = self.pick
+        p['t'] += dt
+        if not p['who'].ai:
+            return
+        p['hop'] -= dt                                 # a CPU looks around a bit, then takes one
+        if p['hop'] <= 0:
+            if p['t'] > 1.9:
+                self.pick_ok()
+                return
+            p['hop'] = .3
+            if p['stage'] == 'map':
+                p['sel'] = random.choice([i for i in range(len(MAPS)) if i != p['sel']])
+            else:
+                p['sel'] = random.randrange(len(ITEMS))
+            self.snd.play('tick')
 
     # ---- render
     def car_art(self, col):
@@ -1596,30 +2667,91 @@ class App:
         img, ax, ay = art.frames[art.frame(c.a)]
         x, y = c.x / PX, c.y / PX
         lift = c.z * LIFT
+        k = 1.0
+        if c.big > 0:                                # swells up, wobbles, shrinks back
+            k = 1 + .75 * min(1, c.big / .3, (5 - c.big) / .25 + .1) + .04 * math.sin(t * 14)
         if c is g.it and g.phase != 'count':
             p = math.sin(t * 8)
-            pygame.draw.circle(low, c.col, (round(x), round(y)), round(12 + 1.5 * p + c.z * 4), 1)
+            pygame.draw.circle(low, c.col, (round(x), round(y)), round((12 + 1.5 * p) * k + c.z * 4), 1)
+        fx, fy = math.cos(c.a), math.sin(c.a)
+        if c.air > 0 and c.jet:                      # thruster under the car while it climbs
+            up = 1 - c.air / c.airmax
+            if up < .5:
+                h = max(2, lift)
+                for w, col in ((5, FIRE[2]), (3, FIRE[1]), (1, FIRE[0])):
+                    pygame.draw.polygon(low, col, [(x - w, y - lift + 1), (x + w, y - lift + 1),
+                                                   (x + random.randint(-1, 1), y - lift + h * (1.1 - up) + w + random.randint(0, 3))])
         if c.bst and c.air <= 0:
-            fx, fy = math.cos(c.a), math.sin(c.a)
-            L = 13 + random.randint(0, 6)
-            bx, by = x - fx * 9, y - fy * 9 - 2
-            pygame.draw.polygon(low, (255, 150, 40), [(bx - fy * 3, by + fx * 3), (x - fx * L, y - fy * L - 2), (bx + fy * 3, by - fx * 3)])
+            L = (13 + random.randint(0, 6)) * k + (8 if c.nitro > 0 else 0)
+            bx, by = x - fx * 9 * k, y - fy * 9 * k - 2
+            w = 4 if c.nitro > 0 else 3
+            pygame.draw.polygon(low, (255, 150, 40), [(bx - fy * w, by + fx * w), (x - fx * L, y - fy * L - 2), (bx + fy * w, by - fx * w)])
             pygame.draw.polygon(low, (255, 230, 120), [(bx - fy * 1.5, by + fx * 1.5), (x - fx * (L - 5), y - fy * (L - 5) - 2),
                                                         (bx + fy * 1.5, by - fx * 1.5)])
         jx = jy = 0
-        if c.ghost > 0 or c.shock > 0:
+        if k != 1:
+            img = pygame.transform.scale(img, (int(img.get_width() * k), int(img.get_height() * k)))
+            ax, ay = ax * k, ay * k
+        elif c.ghost > 0 or c.shock > 0 or c.ice > 0 or c.slow > 0:
             img = img.copy()
         if c.ghost > 0:
             img.set_alpha(90 + int(40 * math.sin(t * 20)))
+            lift += 2 + math.sin(t * 6) * 1.5
         if c.shock > 0:                              # buzzing: shake and flash blue
             jx, jy = random.randint(-1, 1), random.randint(-1, 1)
             if int(t * 24) % 3 == 0:
                 img.fill((70, 90, 160), special_flags=pygame.BLEND_RGB_ADD)
-        low.blit(img, (round(x - ax + jx), round(y - ay - lift + jy)))
+        if c.slow > 0:
+            img.fill((60, 20, 100), special_flags=pygame.BLEND_RGB_ADD)
+        if c.ice > 0:
+            img.fill((60, 100, 130), special_flags=pygame.BLEND_RGB_ADD)
+        px, py = round(x - ax + jx), round(y - ay - lift + jy)
+        low.blit(img, (px, py))
+        cx, cy = round(x), round(y - lift - 3)
+        if c.ice > 0:                                # frozen into a block
+            w, h = 30, 26
+            b = self.ice_block(w, h)
+            low.blit(b, (cx - w // 2, cy - h // 2))
+        if c.shield > 0 and (c.shield > 1.5 or int(t * 12) % 2):
+            r = round(16 * k + math.sin(t * 5))
+            low.blit(self.bubble(r), (cx - r - 1, cy - r - 1))
+            for q in range(3):
+                a = t * 3 + q * 2.1
+                low.fill(WHITE, (round(cx + math.cos(a) * r), round(cy + math.sin(a) * r * .5), 1, 1))
+        if c.mag > 0:
+            pull = c is g.it
+            for q in range(4):
+                u = (t * 1.6 + q / 4) % 1
+                r = int((1 - u if pull else u) * 90) + 6
+                pygame.draw.circle(low, (240, 70, 90) if q % 2 else (90, 140, 255), (cx, cy), r, 1)
+        if c.clock > 0:                              # a little clock spinning over whoever warped time
+            pygame.draw.circle(low, (236, 226, 255), (cx, cy - 20), 5)
+            pygame.draw.circle(low, (120, 70, 190), (cx, cy - 20), 5, 1)
+            pygame.draw.line(low, (60, 40, 100), (cx, cy - 20), (cx + math.cos(t * 9) * 3, cy - 20 + math.sin(t * 9) * 3))
+
+    def ice_block(self, w, h):
+        if 'ice' not in self.cache:
+            s = pygame.Surface((w, h), pygame.SRCALPHA)
+            pygame.draw.rect(s, (150, 215, 255, 120), (0, 0, w, h), border_radius=3)
+            pygame.draw.rect(s, (226, 248, 255, 255), (0, 0, w, h), 1, border_radius=3)
+            pygame.draw.line(s, (240, 252, 255, 220), (4, 9), (10, 3), 2)
+            pygame.draw.line(s, (240, 252, 255, 160), (w - 9, h - 4), (w - 4, h - 9))
+            self.cache['ice'] = s
+        return self.cache['ice']
+
+    def bubble(self, r):
+        if ('bub', r) not in self.cache:
+            s = pygame.Surface((2 * r + 3, 2 * r + 3), pygame.SRCALPHA)
+            c = (r + 1, r + 1)
+            pygame.draw.circle(s, (90, 210, 255, 58), c, r)
+            pygame.draw.circle(s, (120, 230, 255, 235), c, r, 1)
+            pygame.draw.circle(s, (225, 250, 255, 210), (r + 1 - r // 2, r + 1 - r // 2), max(2, r // 5))
+            self.cache[('bub', r)] = s
+        return self.cache[('bub', r)]
 
     def car_labels(self, c):
         g, scr = self.g, self.screen
-        ly = c.y - 40 - c.z * LIFT * PX
+        ly = c.y - 40 - c.z * LIFT * PX - (22 if c.big > 0 else 0)
         if c is g.it:
             pill(scr, (c.x - 18, ly - 12, 36, 24))
             text(scr, 'IT', 17, c.col, (c.x, ly))
@@ -1628,6 +2760,112 @@ class App:
         if c.frz > 0 and g.phase == 'play':
             pill(scr, (c.x - 16, c.y + 20, 32, 24))
             text(scr, str(math.ceil(c.frz)), 17, YEL, (c.x, c.y + 32))
+
+    def draw_fx(self, lay, top):
+        """Rings, flashes, beams and so on. Ground effects go under the cars, the rest over them."""
+        for f in self.g.fxs:
+            if f.top != top or f.t < 0 or f.kind == 'pop':
+                continue
+            u = f.t / f.dur
+            x, y = (f.car.x, f.car.y) if f.car else (f.x, f.y)
+            x, y, inv = x / PX, y / PX, 1 - u
+            if f.kind == 'ring':
+                r0, r1, w = f.a
+                r = (r0 + (r1 - r0) * (1 - inv * inv)) / PX
+                a = int(255 * min(1, inv * 1.6))
+                box_ = (x - r, y - r * .8, 2 * r, 1.6 * r)           # squashed a bit: it lies on the ground
+                if r > 1:
+                    pygame.draw.ellipse(lay, (*f.col, a // 3), box_, max(1, int(w * inv) + 2))
+                    pygame.draw.ellipse(lay, (*f.col, a), box_, max(1, round(w * inv / PX)))
+            elif f.kind == 'star':                                   # comic-book flash
+                r = f.a / PX * (.55 + .45 * inv)
+                rot = f.x * 7
+                pts = [(x + math.cos(rot + k * math.pi / 8) * r * (1 if k % 2 else .42),
+                        y + math.sin(rot + k * math.pi / 8) * r * (1 if k % 2 else .42)) for k in range(16)]
+                pygame.draw.polygon(lay, (*f.col, int(235 * inv)), pts)
+            elif f.kind == 'ball':                                   # fireball that burns out from the middle
+                r = f.a / PX * (.4 + .6 * math.sqrt(u))
+                for q, col in enumerate((FIRE[3], FIRE[2], FIRE[1], FIRE[0])):
+                    rr = r * (1 - q * .22) - u * q * 3
+                    if rr >= 1:
+                        pygame.draw.circle(lay, (*col, int(230 * inv)), (int(x), int(y - u * 5)), int(rr))
+            elif f.kind == 'beam':
+                w = f.a / PX * inv
+                for ww, a in ((w, 90), (w * .6, 150), (w * .25, 235)):
+                    lay.fill((*mix(f.col, WHITE, 1 - ww / (w + .01)), int(a * inv)), (int(x - ww / 2), int(y - 110), max(1, int(ww)), 112))
+                pygame.draw.ellipse(lay, (*f.col, int(150 * inv)), (x - w, y - w * .4, 2 * w, w * .8))
+            elif f.kind == 'trail':
+                x1, y1 = f.a[0] / PX, f.a[1] / PX
+                n = max(2, int(math.hypot(x1 - x, y1 - y) / 5))
+                for k in range(n):
+                    v = k / n
+                    s = math.sin(v * math.pi) * 9
+                    for sg in (1, -1):
+                        px = x + (x1 - x) * v + sg * s * (y1 - y) / (5 * n)
+                        py = y + (y1 - y) * v - sg * s * (x1 - x) / (5 * n)
+                        lay.fill((*(f.col if sg > 0 else (255, 190, 90)), int(230 * inv)), (int(px), int(py), 2, 2))
+            elif f.kind == 'spikes':                                 # ice crystals shooting out of the ground
+                g0 = min(1, u * 5)
+                for a, d in f.a:
+                    sx, sy = x + math.cos(a) * d / PX * g0, y + math.sin(a) * d * .8 / PX * g0
+                    h = (5 + d % 5) * min(1, inv * 2.5)
+                    pygame.draw.polygon(lay, (120, 200, 245, int(230 * min(1, inv * 2))), [(sx - 2, sy), (sx + 2, sy), (sx + math.cos(a) * 3, sy - h)])
+                    pygame.draw.line(lay, (236, 250, 255, int(255 * min(1, inv * 2))), (sx, sy), (sx + math.cos(a) * 3, sy - h))
+            elif f.kind == 'after':
+                a, z = f.a
+                art = self.car_art(self.g.it.col)
+                k = art.frame(a)
+                key = ('sil', f.col, k)
+                if key not in self.cache:
+                    img = art.frames[k][0]
+                    s = pygame.mask.from_surface(img).to_surface(setcolor=(*f.col, 255), unsetcolor=(0, 0, 0, 0))
+                    self.cache[key] = (s, art.frames[k][1], art.frames[k][2])
+                s, ax, ay = self.cache[key]
+                s.set_alpha(int(120 * inv))
+                lay.blit(s, (round(x - ax), round(y - ay - z * LIFT)))
+            elif f.kind == 'tint':
+                lay.fill((*f.col, int(f.a * min(1, inv * 3))))
+
+    def draw_sky(self, lay, t):
+        """Weather, straight from the clock: every flake is a formula, nothing to keep track of."""
+        sky = MAP['sky']
+        if not sky:
+            return
+        for i in range({'snow': 90, 'rain': 80, 'ember': 46, 'dust': 40}[sky]):
+            a, b = (i * 97.31) % 1, (i * 57.77) % 1
+            if sky == 'snow':
+                v = 16 + 22 * b
+                x, y = (a * LW + math.sin(t * .8 + i) * 9 + t * 7) % LW, (b * LH + t * v) % LH
+                lay.fill((255, 255, 255, 190), (int(x), int(y), 1 + (i % 4 == 0), 1 + (i % 4 == 0)))
+            elif sky == 'rain':
+                y = (b * LH + t * (260 + 90 * a)) % LH
+                x = (a * LW - t * 60 + y * -.2) % LW
+                lay.fill((150, 180, 230, 95), (int(x), int(y), 1, 5))
+                if i % 4 == 0:
+                    q = (t * 2 + a) % 1
+                    X, Y = int((a * 7919 + int(t * 2 + a) * 131) % LW), int((b * 6151 + int(t * 2 + a) * 77) % LH)
+                    pygame.draw.ellipse(lay, (150, 190, 240, int(110 * (1 - q))), (X - 3 * q, Y - 2 * q, 6 * q + 1, 4 * q + 1), 1)
+            elif sky == 'ember':
+                y = (b * LH - t * (12 + 20 * a)) % LH
+                x = (a * LW + math.sin(t * 1.3 + i) * 12) % LW
+                lay.fill((255, 150 + i % 60, 60, int(130 + 100 * math.sin(t * 5 + i))), (int(x), int(y), 1, 1))
+            else:
+                x, y = (a * LW + t * (70 + 60 * b)) % LW, (b * LH + math.sin(t + i) * 4) % LH
+                lay.fill((250, 226, 170, 80), (int(x), int(y), 7, 1))
+
+    def draw_twister(self, w, t):
+        low = self.low
+        k = min(1, w[3] / .5, (6 - w[3]) / .3)
+        x, y = w[0] / PX, w[1] / PX
+        pygame.draw.ellipse(low, shade(MAP['ground'][3], .7), (x - 9 * k, y - 3 * k, 18 * k, 7 * k))
+        for i in range(17):
+            r = (2.5 + i * .85) * k
+            ox = math.sin(t * 7 + i * .42) * i * .24
+            z = i * 1.9
+            col = ((206, 218, 226), (150, 164, 178), (178, 192, 204))[(i + int(t * 16)) % 3]
+            pygame.draw.ellipse(low, col, (x + ox - r, y - z - r * .35, 2 * r, r * .7), 1 if i % 2 else 0)
+            a = t * 13 + i * 1.3
+            low.fill(MAP['dust'], (round(x + ox + math.cos(a) * r), round(y - z + math.sin(a) * r * .35), 2, 1))
 
     def draw_zaps(self, t):
         g, low = self.g, self.low
@@ -1704,44 +2942,63 @@ class App:
                 scr.fill((40, 52, 44), (x + 12, y + 26, bw + 2, 8))
                 if c.boost > .01:
                     scr.fill((255, 255, 255) if c.bst else c.col, (x + 12, y + 26, max(4, int(bw * c.boost) // 2 * 2), 8))
-                box(scr, (x + w - 36, y + 4, 32, 32), (30, 48, 36), 255, (70, 96, 78), 6)
+                hot = ITEM[c.item][1] if c.item else None
+                box(scr, (x + w - 38, y + 2, 36, 36), shade(hot, .3) if hot else (30, 48, 36), 255, hot or (70, 96, 78), 6)
                 if c.item:
-                    icon(scr, c.item, x + w - 20, y + 20, .8)
+                    icon(scr, c.item, x + w - 20, y + 20)
             else:
                 text(scr, c.name, 15, (110, 110, 110), (x + 13, y + 13), 'midleft')
                 text(scr, 'OUT', 13, (150, 150, 150), (x + 13, y + 29), 'midleft')
             x += w + gap
 
     def render(self):
+        if self.state == 'pick':
+            self.draw_pick(time.perf_counter())
+            self.snd.skid_vol(0)
+            return
         g, scr, low, t = self.g, self.screen, self.low, time.perf_counter()
         low.blit(self.bg, (0, 0))
         low.blit(g.skid, (0, 0))
+        al = g.alive()
         fx = self.fx
         fx.fill((0, 0, 0, 0))
+        if MAP.get('night'):                                     # headlights
+            for c in al:
+                x, y, z = c.x / PX, c.y / PX - 2, c.z * LIFT
+                for d, w, a in ((52, .34, 26), (38, .26, 34)):
+                    pygame.draw.polygon(fx, (255, 240, 180, a), [
+                        (x + math.cos(c.a) * 9, y + math.sin(c.a) * 9 - z), (x + math.cos(c.a - w) * d, y + math.sin(c.a - w) * d),
+                        (x + math.cos(c.a) * d * 1.07, y + math.sin(c.a) * d * 1.07), (x + math.cos(c.a + w) * d, y + math.sin(c.a + w) * d)])
         for ox, oy, life, _, _ in g.oils:
             a = int(235 * min(1, life / 2))
             x, y = ox / PX, oy / PX
             pygame.draw.ellipse(fx, (16, 16, 22, a), (x - 11, y - 7, 22, 14))
             pygame.draw.ellipse(fx, (16, 16, 22, a), (x - 5, y - 10, 13, 11))
             pygame.draw.ellipse(fx, (38, 38, 56, a), (x - 7, y - 4, 9, 5))
-            fx.fill((130, 120, 180, a), (int(x - 5), int(y - 3), 3, 1))
-        for q in g.parts:
-            a = int(max(0, q[6] / q[7]) * q[9])
-            r = q[4] / PX
-            if r < 1.3:
-                fx.fill((*q[8], a), (int(q[0] / PX), int(q[1] / PX), 1, 1))
-            else:
-                pygame.draw.circle(fx, (*q[8], a), (int(q[0] / PX), int(q[1] / PX)), int(r))
+            k = int(t * 2 + ox) % 3                                  # rainbow shimmer
+            for q, col in enumerate(((150, 110, 210), (90, 150, 210), (110, 190, 150))):
+                fx.fill((*col, a), (int(x - 6 + ((q + k) % 3) * 4), int(y - 3 + q), 3, 1))
+        for x, y, cd in g.spots:                                     # glow under every ? box
+            if cd <= 0:
+                col = CRATE_COLS[int(t * 1.2 + x) % 5]
+                r = 11 + 2 * math.sin(t * 4 + x)
+                pygame.draw.ellipse(fx, (*col, 60), (x / PX - r, y / PX - r * .7, 2 * r, 1.4 * r))
+                pygame.draw.ellipse(fx, (*col, 200), (x / PX - r, y / PX - r * .7, 2 * r, 1.4 * r), 1)
+        self.draw_parts(fx, False)
+        self.draw_fx(fx, False)
         low.blit(fx, (0, 0))
-        al = g.alive()
         for c in al:                                             # shadows sit on the ground
             art = self.car_art(c.col)
             s, sx, sy = art.shadows[art.frame(c.a)]
+            if c.big > 0:
+                s = pygame.transform.scale(s, (int(s.get_width() * 1.7), int(s.get_height() * 1.7)))
+                sx, sy = sx * 1.7, sy * 1.7
             o = 1 + c.z * 7
             low.blit(s, (round(c.x / PX - sx + o), round(c.y / PX - sy + o)))
-        objs = [(tr[5], 0, tr) for tr in self.trees]
+        objs = [(d[5], 0, d) for d in self.deco]
         objs += [(s[1], 1, s) for s in g.spots if s[2] <= 0]
         objs += [(c.y + (1e5 if c.air > 0 else 0), 2, c) for c in al]
+        objs += [(w[1], 3, w) for w in g.twisters]
         objs.sort(key=lambda o: (o[0], o[1]))                    # painter's order: further up the screen first
         for _, kind, o in objs:
             if kind == 0:
@@ -1749,17 +3006,42 @@ class App:
                 low.blit(img, (round(x - ax), round(y - ay)))
             elif kind == 1:
                 sx, sy = o[0] / PX, o[1] / PX
-                img, ax, ay = self.crates[int(t * 6 + sx) % len(self.crates)]
-                bob = round(math.sin(t * 3 + sx) * 1.5) - 3
-                pygame.draw.ellipse(low, (24, 44, 28), (sx - 5, sy - 2, 10, 4))
+                img, ax, ay = self.crates[int(t * 1.2 + o[0]) % 5][int(t * 9 + sx) % 32]
+                bob = round(math.sin(t * 3 + sx) * 1.5) - 4
                 low.blit(img, (round(sx - ax), round(sy - ay + bob)))
-            else:
+                q = (t * .9 + sx) % 1                            # a sparkle now and then
+                if q < .35:
+                    px, py = int(sx - 6 + (sx * 7 + int(t * .9 + sx) * 5) % 13), int(sy - 8 - q * 26)
+                    low.fill(WHITE, (px - 1, py, 3, 1))
+                    low.fill(WHITE, (px, py - 1, 1, 3))
+            elif kind == 2:
                 self.draw_car(o, t)
+            else:
+                self.draw_twister(o, t)
+        for r in g.rockets:
+            img, ax, ay = self.rocket[round(-r[2] / (2 * math.pi) * 32) % 32]
+            pygame.draw.ellipse(low, (20, 24, 22), (r[0] / PX - 4, r[1] / PX - 1, 8, 3))
+            low.blit(img, (round(r[0] / PX - ax), round(r[1] / PX - ay - 7)))
         self.draw_zaps(t)
+        fx.fill((0, 0, 0, 0))
+        self.draw_sky(fx, t)
+        self.draw_fx(fx, True)
+        self.draw_parts(fx, True)
+        low.blit(fx, (0, 0))
         pygame.transform.scale(low, (W, H), scr)
+        if g.shake > .5 and self.state == 'game':
+            k = int(g.shake)
+            scr.scroll(random.randint(-k, k), random.randint(-k, k))
         for c in al:
             self.car_labels(c)
-        if not g.demo:
+        for f in g.fxs:                                          # the name of the power-up floats up
+            if f.kind == 'pop' and f.t >= 0 and f.car.alive:
+                u = f.t / f.dur
+                y = f.car.y - 66 - 34 * (1 - (1 - u) ** 3)
+                if u < .75 or int(t * 20) % 2:
+                    icon(scr, f.a, f.car.x, y)
+                    text(scr, ITEM[f.a][0], 15, f.col, (f.car.x, y - 26))
+        if not g.demo and self.state != 'over':
             self.hud(t)
         if g.flash > 0:
             fl = pygame.Surface((W, H))
@@ -1785,8 +3067,22 @@ class App:
         self.snd.skid_vol(0 if (g.demo or self.state != 'game') else min(.35, max(0, slip - 60) / 500))
         if self.state == 'lobby':
             self.draw_lobby(t)
+        elif self.state == 'over':
+            self.draw_results(t)
         elif self.state != 'game':
             self.draw_menu()
+
+    def draw_parts(self, lay, bright):
+        """Particles: smoke and dust stay on the ground, anything glowing goes over the cars."""
+        for q in self.g.parts:
+            if (q[9] >= 250) != bright:
+                continue
+            a = int(max(0, min(1, q[6] / q[7])) * q[9])
+            r = q[4] / PX
+            if r < 1.3:
+                lay.fill((*q[8], a), (int(q[0] / PX), int(q[1] / PX), 1 + (r > .8), 1 + (r > .8)))
+            else:
+                pygame.draw.circle(lay, (*q[8], a), (int(q[0] / PX), int(q[1] / PX)), int(r))
 
     def dim(self, a=120):
         d = pygame.Surface((W, H), pygame.SRCALPHA)
@@ -1798,24 +3094,16 @@ class App:
         text(self.screen, label, size, (26, 26, 18) if sel else INK, r.center, shadow=not sel)
 
     def draw_menu(self):
-        scr, g = self.screen, self.g
+        scr = self.screen
         self.dim()
         opts = self.options()
         if self.state == 'title':
             r = text(scr, 'DRIFT', 96, COLORS[0], (630, 170), 'midright')
             text(scr, 'TAG', 96, COLORS[1], (r.right + 24, 170), 'midleft')
-            sub = 'Tag another car, or be the one still IT when the clock runs out.'
-        elif self.state == 'paused':
+            sub = 'Stay as close to IT as you dare. Closest for longest wins. Just do not get tagged.'
+        else:
             text(scr, 'Paused', 72, INK, (640, 170))
             sub = 'Esc or Menu button to resume'
-        else:
-            w = g.winner or g.cars[0]
-            text(scr, f'{w.name} wins!', 72, w.col, (640, 160))
-            if g.duel:
-                sub = f'Rounds {g.cars[0].wins}-{g.cars[1].wins}'
-            else:
-                top = max(g.cars, key=lambda c: c.tags)
-                sub = f'Last car standing   |   most tags: {top.name} ({top.tags})'
         text(scr, sub, 20, INK, (640, 240), bold=False)
         self.opt_rects = []
         for i, (label, _) in enumerate(opts):
@@ -1826,9 +3114,128 @@ class App:
         if self.state == 'title':
             n = len(self.pads.pads)
             box(scr, (240, 640, 800, 84), radius=16)
-            text(scr, 'Up to 10 cars: 4 keyboard layouts, Xbox controllers and CPUs.', 18, INK, (640, 666), bold=False)
+            text(scr, f'Up to 10 cars, {len(MAPS)} maps, {len(ITEMS)} power-ups: 4 keyboard layouts, Xbox controllers and CPUs.',
+                 18, INK, (640, 666), bold=False)
             text(scr, f'Controllers connected: {n}   |   M mute   |   F11 fullscreen', 16, MUT, (640, 698), bold=False)
             self.promo.draw(scr)
+
+    # ---- the reveal: bars race up, the tallest one wins
+    def draw_results(self, t):
+        g, scr = self.g, self.screen
+        self.dim(190)
+        done = self.res_t >= RES_TIME
+        u = min(1, self.res_t / RES_TIME)
+        top = max(1.0, max(c.pts for c in g.cars))
+        level = (1 - (1 - u) ** 1.7) * top                       # every bar climbs together until it runs out of points
+        w = g.winner or g.cars[0]
+        low_ = self.lowest()
+        if done:
+            text(scr, f'{w.name} wins!', 72, w.col, (640, 62))
+        else:
+            text(scr, 'Danger points', 56, YEL, (640, 62))
+        text(scr, 'How long, and how close, everybody stayed near IT', 18, MUT, (640, 112), bold=False)
+        n = len(g.cars)
+        bw = min(96, (W - 160) // n - 18) // 2 * 2
+        step = bw + 22
+        x = 640 - (n * step - 22) // 2
+        base, full = 620, 390
+        rank = sorted(g.cars, key=lambda c: -c.pts)
+        for y in range(0, 5):
+            scr.fill((38, 58, 46), (x - 30, base - y * full // 4, n * step + 38, 2))
+        for c in g.cars:
+            p = min(c.pts, level)
+            h = int(full * p / top) // 2 * 2 + 6
+            still = p < c.pts or not done
+            dimmed = done and c is not w
+            col = shade(c.col, .62) if dimmed else c.col
+            scr.fill(shade(col, .4), (x - 2, base - h - 2, bw + 4, h + 4))
+            scr.fill(col, (x, base - h, bw, h))
+            scr.fill(mix(col, WHITE, .45), (x, base - h, 4, h))
+            scr.fill(shade(col, .7), (x + bw - 6, base - h, 6, h))
+            for yy in range(base - h + 14, base, 16):            # blocks, like it is being stacked up
+                scr.fill(shade(col, .84), (x + 4, yy, bw - 10, 2))
+            scr.fill(mix(col, WHITE, .6), (x, base - h, bw, 4))
+            art = self.car_art(c.col)
+            spin = int(t * 14) if (still and p < c.pts) or (done and c is w) else 4
+            img, ax, ay = art.frames[spin % NANG]
+            img = pygame.transform.scale(img, (img.get_width() * PX, img.get_height() * PX))
+            hop = abs(math.sin(t * 6)) * 12 if done and c is w else 0
+            scr.blit(img, (x + bw // 2 - ax * PX, base - h - 12 - ay * PX - hop))
+            if done and c is w:                                  # crown
+                cx, cy = x + bw // 2, base - h - 50 - hop
+                pygame.draw.polygon(scr, (120, 80, 10), [(cx - 20, cy + 12), (cx - 20, cy - 12), (cx - 9, cy), (cx, cy - 16), (cx + 9, cy), (cx + 20, cy - 12), (cx + 20, cy + 12)])
+                pygame.draw.polygon(scr, YEL, [(cx - 18, cy + 10), (cx - 18, cy - 7), (cx - 9, cy + 3), (cx, cy - 11), (cx + 9, cy + 3), (cx + 18, cy - 7), (cx + 18, cy + 10)])
+                scr.fill((255, 90, 78), (cx - 2, cy + 3, 4, 4))
+            text(scr, c.name, 16, c.col, (x + bw // 2, base + 16))
+            if p >= c.pts - 1e-6:
+                text(scr, str(round(c.pts)), 24, WHITE, (x + bw // 2, base + 40))
+                text(scr, f'#{rank.index(c) + 1}', 14, YEL if c is w else MUT, (x + bw // 2, base + 62))
+            x += step
+        self.opt_rects = []
+        if not done:
+            text(scr, 'Any button to skip', 15, MUT, (640, 770), bold=False)
+            return
+        for i in range(110):                                     # confetti
+            a, b = (i * 97.31) % 1, (i * 57.77) % 1
+            y = (b * 900 + (self.res_t - RES_TIME) * (120 + 120 * a)) % 900 - 60
+            xx = (a * W + math.sin(t * 2 + i) * 24) % W
+            scr.fill(COLORS[i % 10], (int(xx) // 2 * 2, int(y) // 2 * 2, 6, 6 if math.sin(t * 7 + i) > 0 else 2))
+        text(scr, f'{w.name} picks the next map and a power-up.   {low_.name} has the fewest points and starts as IT.',
+             18, INK, (640, 712), bold=False)
+        for i, (label, _) in enumerate(self.options()):
+            r = pygame.Rect(0, 0, 230, 44)
+            r.center = (640 + (i - 1) * 250, 758)
+            self.button(r, label, i == self.sel, 20)
+            self.opt_rects.append(r)
+
+    def draw_pick(self, t):
+        scr, p = self.screen, self.pick
+        who = p['who']
+        scr.fill((10, 24, 16))
+        for y in range(-1, 14):                                  # slow diagonal stripes
+            for x in range(-1, 11):
+                if (x + y) % 2 == 0:
+                    scr.fill((13, 30, 20), (x * 128 + int(t * 20) % 128 // 2 * 2 - 64, y * 64, 128, 64))
+        stage = p['stage']
+        text(scr, f'{who.name}: pick {"the map" if stage == "map" else "your starting power-up"}', 48, who.col, (640, 56))
+        if who.ai:
+            tip = f'{who.name} is thinking...'
+        elif who.ctrl[0] == 'pad':
+            tip = 'Stick or D-pad to choose, A to take it'
+        else:
+            tip = f'{who.ctrl[1]} to choose, Space or Enter to take it (or click)'
+        text(scr, tip, 18, MUT, (640, 104), bold=False)
+        self.opt_rects = []
+        if stage == 'map':
+            for i, m in enumerate(MAPS):
+                r = pygame.Rect(120 + (i % 3) * 356, 134 + (i // 3) * 304, 328, 288)
+                sel = i == p['sel']
+                box(scr, r, (30, 62, 42) if sel else (16, 40, 26), 255, YEL if sel else (52, 84, 62), 12)
+                scr.blit(self.thumb(i), (r.x + 4, r.y + 4))
+                text(scr, m['name'], 26, YEL if sel else INK, (r.centerx, r.y + 228))
+                text(scr, m['note'], 14, MUT, (r.centerx, r.y + 254), bold=False)
+                if i == MAPI:
+                    text(scr, 'just played', 13, who.col, (r.centerx, r.y + 272), bold=False)
+                self.opt_rects.append(r)
+        else:
+            for i, k in enumerate(ITEMS):
+                r = pygame.Rect(80 + (i % 7) * 162, 170 + (i // 7) * 200, 148, 180)
+                name, col = ITEM[k][0], ITEM[k][1]
+                sel = i == p['sel']
+                box(scr, r, shade(col, .38) if sel else (16, 40, 26), 255, YEL if sel else shade(col, .6), 12)
+                icon(scr, k, r.centerx, r.y + 76 - (abs(math.sin(t * 6)) * 8 if sel else 0), 6)
+                text(scr, name, 18, WHITE if sel else col, (r.centerx, r.y + 156))
+                self.opt_rects.append(r)
+            box(scr, (240, 590, 800, 90), radius=14)
+            k = ITEMS[p['sel']]
+            text(scr, ITEM[k][0], 28, ITEM[k][1], (640, 618))
+            text(scr, ITEM[k][3], 18, INK, (640, 652), bold=False)
+            text(scr, f'Next map: {MAPS[p["map"]]["name"]}', 16, MUT, (640, 712), bold=False)
+
+    def thumb(self, i):
+        if ('thumb', i) not in self.cache:
+            self.cache[('thumb', i)] = pygame.transform.scale(map_thumb(i), (320, 200))
+        return self.cache[('thumb', i)]
 
     def draw_lobby(self, t):
         scr = self.screen
@@ -1862,15 +3269,16 @@ class App:
         if n < 2:
             msg, mc = 'Need at least 2 cars. Join, or add CPUs.', MUT
         elif n == 2:
-            msg, mc = '2 cars: first to 3 rounds. Whoever is IT at the buzzer loses the round.', INK
+            msg, mc = '2 cars: first to 3 rounds. IT at the buzzer loses the round and the points from it.', INK
         else:
-            msg, mc = f'{n} cars - knockout: whoever is IT at the buzzer is out. Last car left wins.', INK
+            msg, mc = f'{n} cars - knockout: whoever is IT at the buzzer is out. Most secret danger points wins.', INK
         text(scr, msg, 18, mc, (640, 418), bold=False)
         labels = [('+ CPU  (+)', self.add_cpu), ('- CPU  (-)', self.remove_cpu),
-                  (f'CPU: {self.skill}  (Tab)', self.cycle_skill), ('Start  (Space / Menu)', self.start),
+                  (f'CPU: {self.skill}  (Tab)', self.cycle_skill),
+                  (f'Map: {MAP["name"]}  (N / X)', self.cycle_map), ('Start  (Space / Menu)', self.start),
                   ('Back  (Esc)', self.to_title)]
-        widths = [150, 150, 200, 240, 150]
-        x = (W - (sum(widths) + 12 * 4)) // 2
+        widths = [130, 130, 190, 240, 230, 130]
+        x = (W - (sum(widths) + 12 * 5)) // 2
         self.btns = []
         for (lab, fn), bw in zip(labels, widths):
             r = pygame.Rect(x, 446, bw, 44)
@@ -1884,9 +3292,10 @@ class App:
             text(scr, ('Drive with ' + lay + '   ' if lay != 'Xbox' else '') + help_, 17, INK, (290, y), 'midleft', bold=False)
         text(scr, f'Controllers connected: {len(self.pads.pads)}.  Several players on one keyboard: some keyboards miss key combos.',
              15, MUT, (640, 718), bold=False)
-        text(scr, 'Ramps launch you (no tags mid-air).  ? boxes: Nitro, Oil, Ghost, Shock, Spring.  Grass is slow.',
-             15, MUT, (640, 746), bold=False)
-
+        text(scr, 'The closer you stay to IT, the more secret danger points you earn. They are only shown at the end. The winner picks the next',
+             15, INK, (640, 742), bold=False)
+        text(scr, 'map and a starting power-up. The fewest points starts as IT. Ramps launch you, ? boxes hold power-ups, off-road is slow.',
+             15, INK, (640, 762), bold=False)
 
     def run(self):
         clock = pygame.time.Clock()
@@ -1926,7 +3335,11 @@ class FakePad:
         return True
 
 
-def selftest(out):
+PARTS = ('core', 'items', 'duel', 'ten')
+
+
+def selftest(out, parts=PARTS):
+    """All parts by default; name some (core items duel ten) to run them side by side in separate processes."""
     os.makedirs(out, exist_ok=True)
     app = App()
     g = app.g
@@ -1947,125 +3360,140 @@ def selftest(out):
     def padbtn(iid, b):
         app.event(pygame.event.Event(pygame.CONTROLLERBUTTONDOWN, instance_id=iid, button=b))
 
-    d, _ = dijk(node_at(*LS[0][:2]))
-    check(all(d[node_at(x, y)] < 1e17 for x, y in ITEM_SPOTS), 'every item box reachable by the CPU')
-    print('real controllers seen:', [app.pads.label(i) for i in app.pads.order])
-    for _ in range(240):
-        app.tick(DT)
-    shot('01_title')
-    # ---- lobby: four keyboard layouts + a pad + CPUs
-    app.menu_act('ok')
-    check(app.state == 'lobby', 'Play opens the lobby')
-    app.slots = []
-    for k in (B.K_w, B.K_UP, B.K_i, B.K_t):
-        key(k)
-    check([s[1] for s in app.slots] == ['WASD', 'Arrows', 'IJKL', 'TFGH'], f'4 keyboard layouts join ({app.slots})')
-    key(B.K_k)
-    check(('kb', 'IJKL') not in app.slots and len(app.slots) == 3, 'K leaves the IJKL seat')
-    fp = FakePad()
-    app.pads.add_fake(900, fp)
-    padbtn(900, B.CONTROLLER_BUTTON_A)
-    check(('pad', 900) in app.slots, 'controller A joins')
-    for _ in range(9):
-        key(B.K_EQUALS)
-    check(len(app.slots) == MAX_CARS, f'CPUs fill up to {MAX_CARS} ({len(app.slots)})')
-    key(B.K_i)
-    check(len(app.slots) == MAX_CARS and ('kb', 'IJKL') in app.slots, 'joining a full lobby replaces a CPU')
-    key(B.K_TAB)
-    check(app.skill == 'hard', 'Tab cycles CPU skill')
-    key(B.K_TAB)
-    key(B.K_TAB)
-    shot('02_lobby')
-    fp.ax = {B.CONTROLLER_AXIS_TRIGGERRIGHT: 32767, B.CONTROLLER_AXIS_LEFTX: -32767}
-    fp.bt = {B.CONTROLLER_BUTTON_B}
-    pi = app.pads.state(900)
-    check(pi.t > .95 and pi.s < -.95 and pi.hb == 1, f'pad maps RT gas, stick steer, B drift ({pi.t:.2f},{pi.s:.2f},{pi.hb})')
-    fp.ax = {B.CONTROLLER_AXIS_TRIGGERLEFT: 32767}
-    fp.bt = set()
-    check(app.pads.state(900).t < -.95, 'pad LT brakes')
-    padbtn(900, B.CONTROLLER_BUTTON_START)
-    check(app.state == 'game' and len(g.cars) == MAX_CARS, '10-car match starts from the pad Menu button')
-    pc = next(c for c in g.cars if c.ctrl == ('pad', 900))
-    fp.ax = {B.CONTROLLER_AXIS_TRIGGERRIGHT: 32767}
-    top_sp = 0.0
-    for _ in range(int(5.5 * 120)):
-        app.tick(DT)
-        top_sp = max(top_sp, math.hypot(pc.vx, pc.vy))
-    check(top_sp > 120, f'pad car drives (top speed {top_sp:.0f})')
-    fp.ax = {}
-    padbtn(900, B.CONTROLLER_BUTTON_START)
-    check(app.state == 'paused', 'Menu button pauses')
-    padbtn(900, B.CONTROLLER_BUTTON_START)
-    check(app.state == 'game', 'Menu button resumes')
-    # ---- physics unit checks
-    g.start_match([('cpu', None), ('cpu', None)], 'normal')
-    c, o = g.cars
-    g.phase, g.it = 'play', o
+    for i, m in enumerate(MAPS if 'core' in parts else []):
+        t0 = time.perf_counter()
+        app.set_map(i)
+        took = time.perf_counter() - t0
+        g.start_demo()
+        d, _ = dijk(node_at(*LS[0][:2]))
+        ok = all(d[node_at(x, y)] < 1e17 for x, y in ITEM_SPOTS + [p[:2] for p in STARTS])
+        clear = all(not in_tree(p[0], p[1]) for p in STARTS)
+        check(ok and clear and len(RAMPS) == m['ramps'] and len(ITEM_SPOTS) == 8,
+              f"map {m['name']}: all roads and boxes reachable, {len(RAMPS)} ramps, {len(DECO)} props, loads in {took:.2f}s")
+        shot(f'map_{i}')
+    app.set_map(0)
+    g.start_demo()
+    def core():
+        print('real controllers seen:', [app.pads.label(i) for i in app.pads.order])
+        for _ in range(240):
+            app.tick(DT)
+        shot('01_title')
+        # ---- lobby: four keyboard layouts + a pad + CPUs
+        app.menu_act('ok')
+        check(app.state == 'lobby', 'Play opens the lobby')
+        app.slots = []
+        for k in (B.K_w, B.K_UP, B.K_i, B.K_t):
+            key(k)
+        check([s[1] for s in app.slots] == ['WASD', 'Arrows', 'IJKL', 'TFGH'], f'4 keyboard layouts join ({app.slots})')
+        key(B.K_k)
+        check(('kb', 'IJKL') not in app.slots and len(app.slots) == 3, 'K leaves the IJKL seat')
+        fp = FakePad()
+        app.pads.add_fake(900, fp)
+        padbtn(900, B.CONTROLLER_BUTTON_A)
+        check(('pad', 900) in app.slots, 'controller A joins')
+        for _ in range(9):
+            key(B.K_EQUALS)
+        check(len(app.slots) == MAX_CARS, f'CPUs fill up to {MAX_CARS} ({len(app.slots)})')
+        key(B.K_i)
+        check(len(app.slots) == MAX_CARS and ('kb', 'IJKL') in app.slots, 'joining a full lobby replaces a CPU')
+        key(B.K_TAB)
+        check(app.skill == 'hard', 'Tab cycles CPU skill')
+        key(B.K_TAB)
+        key(B.K_TAB)
+        shot('02_lobby')
+        fp.ax = {B.CONTROLLER_AXIS_TRIGGERRIGHT: 32767, B.CONTROLLER_AXIS_LEFTX: -32767}
+        fp.bt = {B.CONTROLLER_BUTTON_B}
+        pi = app.pads.state(900)
+        check(pi.t > .95 and pi.s < -.95 and pi.hb == 1, f'pad maps RT gas, stick steer, B drift ({pi.t:.2f},{pi.s:.2f},{pi.hb})')
+        fp.ax = {B.CONTROLLER_AXIS_TRIGGERLEFT: 32767}
+        fp.bt = set()
+        check(app.pads.state(900).t < -.95, 'pad LT brakes')
+        padbtn(900, B.CONTROLLER_BUTTON_START)
+        check(app.state == 'game' and len(g.cars) == MAX_CARS, '10-car match starts from the pad Menu button')
+        pc = next(c for c in g.cars if c.ctrl == ('pad', 900))
+        fp.ax = {B.CONTROLLER_AXIS_TRIGGERRIGHT: 32767}
+        top_sp = 0.0
+        for _ in range(int(5.5 * 120)):
+            app.tick(DT)
+            top_sp = max(top_sp, math.hypot(pc.vx, pc.vy))
+        check(top_sp > 120, f'pad car drives (top speed {top_sp:.0f})')
+        fp.ax = {}
+        padbtn(900, B.CONTROLLER_BUTTON_START)
+        check(app.state == 'paused', 'Menu button pauses')
+        padbtn(900, B.CONTROLLER_BUTTON_START)
+        check(app.state == 'game', 'Menu button resumes')
+        # ---- physics unit checks
+        g.start_match([('cpu', None), ('cpu', None)], 'normal')
+        c, o = g.cars
+        g.phase, g.it = 'play', o
 
-    def drive(x, y, a, secs, inp):
-        c.reset(x, y, a)
-        o.reset(5, 5, 0)
-        for _ in range(int(secs * 120)):
-            c.inp = inp
-            g.step(c, DT)
-        return math.hypot(c.vx, c.vy)
+        def drive(x, y, a, secs, inp):
+            c.reset(x, y, a)
+            o.reset(5, 5, 0)
+            for _ in range(int(secs * 120)):
+                c.inp = inp
+                g.step(c, DT)
+            return math.hypot(c.vx, c.vy)
 
-    def strip(lo, hi, length):
-        return next(((xx, yy) for yy in range(14, H - 14, 6) for xx in range(14, W - length - 14, 6)
-                     if all(lo <= df(xx + k, yy) - HW <= hi and not in_tree(xx + k, yy) for k in range(0, length, 6))), None)
+        def strip(lo, hi, length):
+            return next(((xx, yy) for yy in range(14, H - 14, 6) for xx in range(14, W - length - 14, 6)
+                         if all(lo <= df(xx + k, yy) - HW <= hi and not in_tree(xx + k, yy) for k in range(0, length, 6))), None)
 
-    def coast(at, secs=.6, v0=260):
-        c.reset(at[0], at[1], 0)
-        o.reset(5, 5, 0)
-        c.vx = v0
-        for _ in range(int(secs * 120)):
+        def coast(at, secs=.6, v0=260):
+            c.reset(at[0], at[1], 0)
+            o.reset(5, 5, 0)
+            c.vx = v0
+            for _ in range(int(secs * 120)):
+                c.inp = Inp(1)
+                g.step(c, DT)
+            return math.hypot(c.vx, c.vy)
+
+        deep, near = strip(GRASS_DEEP, 999, 110), strip(4, 24, 110)
+        check(deep is not None and near is not None, f'found strips of thick grass {deep} and verge {near}')
+        c.reset(*frame_at(LS, 112))
+        c.vx, c.vy = math.cos(c.a) * TOP, math.sin(c.a) * TOP
+        for _ in range(30):
             c.inp = Inp(1)
             g.step(c, DT)
-        return math.hypot(c.vx, c.vy)
+        sp_road = math.hypot(c.vx, c.vy)
+        if deep and near:
+            sp_deep, sp_near = coast(deep), coast(near)
+            check(sp_road > TOP * .9 and sp_near > sp_deep * 1.3 and sp_deep < TOP * .6,
+                  f'road {sp_road:.0f} > verge grass {sp_near:.0f} > thick grass {sp_deep:.0f}')
+        check(grass_top(rough(HW + 8)) > .85 and grass_top(rough(HW + GRASS_DEEP)) < .45 and
+              all(rough(HW + d) <= rough(HW + d + 5) for d in range(0, 150, 5)), 'verge is fast, thick grass is slow')
+        rx, ry, ra = RAMPS[0]
+        c.reset(rx - math.cos(ra) * 60, ry - math.sin(ra) * 60, ra)
+        c.vx, c.vy = math.cos(ra) * 300, math.sin(ra) * 300
+        flew = False
+        for i in range(60):
+            c.inp = Inp(1)
+            g.step(c, DT)
+            flew |= c.air > 0
+        check(flew, 'ramp launches a fast car')
+        c.reset(400, 400, 0)
+        g.oils = [[400, 400, 5, 1, 0]]
+        g.step(c, DT)
+        check(c.spin > 0, 'oil slick spins you out')
+        g.oils = []
+        o.reset(*frame_at(LS, 40))
+        c.reset(*frame_at(LS, 30))
+        c.item = 'shock'
+        g.use_item(c)
+        check(o.shock > 0, 'shock hits the other car')
+        check(g.bolts and g.bolts[-1][0] is c and g.bolts[-1][1] is o, 'shock bolt is hooked to both cars')
+        g.phase = 'play'
+        app.state = 'game'
+        o.vx = 200
+        for _ in range(8):
+            g.update(DT, lambda car: Inp())
+        shot('05_shock')
+        c.item = 'spring'
+        g.use_item(c)
+        check(c.air > 0, 'spring makes you jump')
 
-    deep, near = strip(GRASS_DEEP, 999, 110), strip(4, 24, 110)
-    check(deep is not None and near is not None, f'found strips of thick grass {deep} and verge {near}')
-    c.reset(*frame_at(LS, 112))
-    c.vx, c.vy = math.cos(c.a) * TOP, math.sin(c.a) * TOP
-    for _ in range(30):
-        c.inp = Inp(1)
-        g.step(c, DT)
-    sp_road = math.hypot(c.vx, c.vy)
-    if deep and near:
-        sp_deep, sp_near = coast(deep), coast(near)
-        check(sp_road > TOP * .9 and sp_near > sp_deep * 1.3 and sp_deep < TOP * .6,
-              f'road {sp_road:.0f} > verge grass {sp_near:.0f} > thick grass {sp_deep:.0f}')
-    check(grass_top(rough(HW + 8)) > .85 and grass_top(rough(HW + GRASS_DEEP)) < .45 and
-          all(rough(HW + d) <= rough(HW + d + 5) for d in range(0, 150, 5)), 'verge is fast, thick grass is slow')
-    rx, ry, ra = RAMPS[0]
-    c.reset(rx - math.cos(ra) * 60, ry - math.sin(ra) * 60, ra)
-    c.vx, c.vy = math.cos(ra) * 300, math.sin(ra) * 300
-    flew = False
-    for i in range(60):
-        c.inp = Inp(1)
-        g.step(c, DT)
-        flew |= c.air > 0
-    check(flew, 'ramp launches a fast car')
-    c.reset(400, 400, 0)
-    g.oils = [[400, 400, 5, 1, 0]]
-    g.step(c, DT)
-    check(c.spin > 0, 'oil slick spins you out')
-    g.oils = []
-    o.reset(*frame_at(LS, 40))
-    c.reset(*frame_at(LS, 30))
-    c.item = 'shock'
-    g.use_item(c)
-    check(o.shock > 0, 'shock hits the other car')
-    check(g.bolts and g.bolts[-1][0] is c and g.bolts[-1][1] is o, 'shock bolt is hooked to both cars')
-    g.phase = 'play'
-    app.state = 'game'
-    o.vx = 200
-    for _ in range(8):
-        g.update(DT, lambda car: Inp())
-    shot('05_shock')
-    c.item = 'spring'
-    g.use_item(c)
-    check(c.air > 0, 'spring makes you jump')
+    if 'core' in parts:
+        core()
 
     def play_out(cap, tag):
         took, sim, frames = {}, 0.0, 0
@@ -2089,30 +3517,180 @@ def selftest(out):
         shot(tag + '_over')
         return sim
 
+    def items():
+        """Every power-up does its job, and leaves a picture of its effect."""
+        def scene(kind, gap, i_am_it=False):
+            g.start_match([('cpu', None)] * 4, 'normal')
+            cs = g.cars
+            g.phase, g.time_left = 'play', 40
+            me, foe_ = cs[0], cs[1]
+            g.it = me if i_am_it else foe_
+            g.spots = []
+            me.reset(600, 372, 0)
+            foe_.reset(600 + gap, 372, math.pi)
+            cs[2].reset(600, 372 - 90, 0)
+            cs[3].reset(1000, 110, 0)
+            for q in cs:
+                q.ai = None
+            me.item = kind
+            g.use_item(me)
+            check(me.item is None, f'{kind} is used up')
+            return me, foe_, cs[2]
+
+        def run(n, snap=None, at=()):
+            for k in range(n):
+                g.update(DT, lambda car: Inp())
+                if k in at:
+                    app.state = 'game'
+                    shot(f'fx_{snap}_{at.index(k)}')
+
+        me, o, q = scene('rocket', 220)
+        run(110, 'rocket', (20, 58, 66))
+        check(o.spin > 0 or o.air > 0, 'rocket hits the car it is after')
+        me, o, q = scene('blast', 100)
+        run(30, 'blast', (6, 20))
+        check(o.vx > 60 and q.vy < -60, f'shockwave throws cars away ({o.vx:.0f}, {q.vy:.0f})')
+        me, o, q = scene('shield', 60)
+        run(20, 'shield', (12,))
+        o.x = me.x + 20
+        g.tag_cd = 0
+        run(2)
+        check(g.it is o and me.shield <= 0, 'shield blocks one tag and pops')
+        run(60)
+        o.x, o.y, o.air, o.vx, g.tag_cd = me.x + 20, me.y, 0, 0, 0
+        me.air = 0
+        run(2)
+        check(g.it is me, 'the next tag counts')
+        me, o, q = scene('magnet', 200, True)
+        run(60, 'magnet', (30,))
+        check(o.x < 790, f'magnet drags cars towards IT ({o.x:.0f})')
+        me, o, q = scene('magnet', 120)
+        run(60)
+        check(o.x > 740, f'magnet pushes IT away from a runner ({o.x:.0f})')
+        me, o, q = scene('swap', 80)
+        run(12, 'swap', (8,))
+        check(math.hypot(me.x - 1000, me.y - 110) < 30 or math.hypot(me.x - 600, me.y - 282) < 30, f'swap trades places ({me.x:.0f},{me.y:.0f})')
+        me, o, q = scene('freeze', 120)
+        run(50, 'freeze', (10, 40))
+        check(o.ice > 0 and q.ice > 0 and g.cars[3].ice <= 0, 'freeze hits near cars only')
+        p0 = me.rpts
+        run(10)
+        check(me.rpts == p0, 'no points for sitting next to a frozen IT')
+        me, o, q = scene('giant', 200)
+        run(40, 'giant', (30,))
+        check(me.big > 0, 'giant grows')
+        me, o, q = scene('slow', 200)
+        o.vx = q.vx = 0
+        run(30, 'slow', (24,))
+        check(o.slow > 0 and me.slow <= 0, 'time warp slows everybody else')
+        me, o, q = scene('tornado', 110)
+        flew = False
+        for k in range(3):
+            run(60, f'tornado{k}', (30,))
+            flew |= o.air > 0
+        check(flew, 'tornado flings a car')
+        for kind in ('nitro', 'spring', 'ghost', 'oil', 'shock'):
+            scene(kind, 150)
+            g.cars[0].vx = 200
+            run(30, kind, (10, 26))
+        # ---- secret points
+        me, o, q = scene('spring', 60)
+        me.reset(600, 372, 0)
+        q.reset(600, 372 - 200, 0)
+        g.tag_cd = 9
+        run(120)
+        check(me.rpts > q.rpts > 0 == g.cars[3].rpts and o.rpts == 0,
+              f'closer to IT earns more: {me.rpts:.1f} > {q.rpts:.1f} > far {g.cars[3].rpts:.1f}, IT {o.rpts:.1f}')
+        # ---- the end of a game: bars, winner picks map and power-up, fewest points is IT
+        fp = FakePad()
+        app.pads.add_fake(901, fp)
+        app.slots = [('pad', 901), ('kb', 'WASD')] + [('cpu', None)] * 4
+        app.start()
+        for q, pts in zip(g.cars, (40, 120, 88, 12, 61, 97)):
+            q.pts = pts
+        g.winner = g.cars[1]
+        g.phase = 'over'
+        app.tick(DT)
+        check(app.state == 'over', 'the match ends on the points reveal')
+        for k in range(int(2.4 * 120)):
+            app.tick(DT)
+        shot('10_reveal')
+        for k in range(int(4 * 120)):
+            app.tick(DT)
+        shot('11_winner')
+        key(B.K_RETURN)
+        check(app.state == 'pick' and app.pick['who'] is g.cars[1], 'most points gets to pick')
+        padbtn(901, B.CONTROLLER_BUTTON_DPAD_RIGHT)
+        check(app.pick['sel'] == MAPI, 'other players cannot pick for the winner')
+        key(B.K_d)
+        key(B.K_s)
+        want = app.pick['sel']
+        shot('12_pick_map')
+        key(B.K_SPACE)
+        key(B.K_d)
+        key(B.K_d)
+        gift = ITEMS[app.pick['sel']]
+        shot('13_pick_item')
+        key(B.K_SPACE)
+        check(app.state == 'game' and MAPI == want == 4, f'the next game is on the picked map ({MAP["name"]})')
+        check(g.cars[1].item == gift and g.it is g.cars[3], f'winner starts with {gift}, fewest points starts as IT')
+        g.winner, g.phase = g.cars[4], 'over'
+        app.tick(DT)
+        app.res_t = RES_TIME
+        app.menu_act('ok')
+        for k in range(6 * 120):
+            app.tick(DT)
+        check(app.state == 'game' and g.cars[4].item is not None, f'a CPU winner picks by itself ({MAP["name"]})')
+        app.set_map(0)
+        app.to_lobby()
+        padbtn(901, B.CONTROLLER_BUTTON_X)
+        key(B.K_n)
+        check(MAPI == 2, 'N and pad X change the map in the lobby')
+        shot('14_lobby_map')
+        app.set_map(0)
+
+    if 'items' in parts:
+        items()
+
     # ---- full duel (CPU vs CPU)
-    g.start_match([('cpu', None), ('cpu', None)], 'normal')
-    sim = play_out(600, '03_duel')
-    check(app.state == 'over' and g.winner is not None, f'duel reaches a winner ({sim:.0f}s)')
-    # ---- 10-car knockout
-    t0 = dict(g.stats)
-    g.start_match([('cpu', None)] * 10, 'normal')
-    app.state = 'game'
-    for _ in range(8 * 120):
-        app.tick(DT)
-    t1 = time.perf_counter()
-    for _ in range(240):
-        app.tick(DT)
-        app.tick(DT)
-        app.render()
-    ms = (time.perf_counter() - t1) / 240 * 1000
-    check(ms < 8.3, f'10-car frame cost {ms:.2f} ms (needs < 8.3 for 120 fps)')
-    sim = play_out(9 * 50 + 60, '04_ten')
-    outs = sum(1 for cc in g.cars if not cc.alive)
-    check(app.state == 'over' and g.winner is not None and outs == 9, f'10-car knockout ends with one winner ({sim:.0f}s, {outs} out)')
-    st = g.stats
-    print(f"stats {st}")
-    check(st['tags'] - t0['tags'] >= 5, f"tags happen in the 10-car game ({st['tags'] - t0['tags']})")
-    check(sum(st['used'].values()) >= 5, f"items get used ({st['used']})")
+    if 'duel' in parts:
+        app.set_map(1)
+        g.start_match([('cpu', None), ('cpu', None)], 'normal')
+        sim = play_out(600, '03_duel')
+        check(app.state == 'over' and g.winner is not None, f'duel reaches a winner ({sim:.0f}s)')
+    def ten():
+        # ---- 10-car knockout
+        t0 = dict(g.stats)
+        g.start_match([('cpu', None)] * 10, 'normal')
+        app.state = 'game'
+        gaps, near = [], []
+        for k in range(24 * 120):
+            app.tick(DT)
+            if k > 8 * 120 and k % 60 == 0 and g.phase == 'play':
+                run = [q for q in g.alive() if q is not g.it]
+                gaps += [min(math.hypot(q.x - r.x, q.y - r.y) for r in run if r is not q) for q in run]
+                near += [math.hypot(q.x - g.it.x, q.y - g.it.y) < NEAR for q in run]
+        gap, share = sum(gaps) / len(gaps), sum(near) / len(near)
+        check(gap > 100 and share > .3, f'bots keep apart ({gap:.0f}px to the next one) and go for points ({share:.0%} of the time near IT)')
+        t1 = time.perf_counter()
+        for _ in range(240):
+            app.tick(DT)
+            app.tick(DT)
+            app.render()
+        ms = (time.perf_counter() - t1) / 240 * 1000
+        check(ms < 8.3, f'10-car frame cost {ms:.2f} ms (needs < 8.3 for 120 fps)')
+        sim = play_out(9 * 50 + 60, '04_ten')
+        outs = sum(1 for cc in g.cars if not cc.alive)
+        check(app.state == 'over' and g.winner is not None and outs == 9, f'10-car knockout ends with one winner ({sim:.0f}s, {outs} out)')
+        st = g.stats
+        print(f"stats {st}")
+        check(st['tags'] - t0['tags'] >= 5, f"tags happen in the 10-car game ({st['tags'] - t0['tags']})")
+        check(sum(st['used'].values()) >= 5, f"items get used ({st['used']})")
+        pts = sorted((q.pts for q in g.cars), reverse=True)
+        check(g.winner.pts == pts[0] and pts[0] > pts[-1] >= 0, f'most danger points wins ({pts[0]:.0f} .. {pts[-1]:.0f})')
+
+    if 'ten' in parts:
+        ten()
     print('SELFTEST', 'OK' if not fails else f'FAILED: {fails}')
     pygame.quit()
     return 0 if not fails else 1
@@ -2121,5 +3699,5 @@ def selftest(out):
 if __name__ == '__main__':
     if HEADLESS:
         i = sys.argv.index('--selftest')
-        sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else 'selftest_out'))
+        sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else 'selftest_out', sys.argv[i + 2:] or PARTS))
     App().run()
