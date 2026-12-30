@@ -11,6 +11,7 @@ Games in another language: same folder, same file name, a line "=== date  Name v
 import faulthandler
 import os
 import platform
+import re
 import sys
 import threading
 import time
@@ -37,8 +38,22 @@ def _off():
 def _private(text):
     """The name of the Windows account stays out of it."""
     for form in (HOME.replace("\\", "\\\\"), HOME, HOME.replace("\\", "/")):
-        text = text.replace(form, "~")
+        text = re.sub(re.escape(form), "~", text, flags=re.I)
     return text
+
+
+def _tidy():
+    """Old entries: only the newest ones stay, and crashes below Python, which write their lines themselves, lose the
+    account name here, at the next start."""
+    if not os.path.exists(path()):
+        return
+    with open(path(), "rb") as f:
+        old = f.read()
+    text = old if len(old) <= BIGGEST else old[-BIGGEST // 2:]
+    new = _private(text.decode("utf-8", "replace")).encode("utf-8")
+    if new != old:
+        with open(path(), "wb") as f:
+            f.write(new)
 
 
 def note(error, where=""):
@@ -76,12 +91,7 @@ def install(name, version=""):
     sys.excepthook, threading.excepthook = hook, thread_hook
     try:                                                          # crashes below Python: SDL, the graphics driver
         os.makedirs(folder(), exist_ok=True)
-        if os.path.exists(path()) and os.path.getsize(path()) > BIGGEST:      # keep the newest half
-            with open(path(), "rb") as f:
-                f.seek(-BIGGEST // 2, 2)
-                rest = f.read()
-            with open(path(), "wb") as f:
-                f.write(rest)
+        _tidy()
         _native = open(path(), "a", encoding="utf-8")
         faulthandler.enable(_native, all_threads=True)
     except Exception:
