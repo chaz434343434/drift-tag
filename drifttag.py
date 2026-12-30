@@ -13,6 +13,11 @@ if HEADLESS:
     os.environ['SDL_AUDIODRIVER'] = 'dummy'
 os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
 
+import cc_crash
+from cc_version import NAME, VERSION
+if __name__ == '__main__':
+    cc_crash.install(NAME, VERSION)      # this early, so that a failing import below is written down too
+
 import ctypes
 import heapq
 import json
@@ -29,7 +34,6 @@ import pygame
 import cc_promo
 import cc_update
 import drift_net as net
-from cc_version import VERSION
 
 W, H = 1280, 800
 HW = 46            # road half width
@@ -5224,4 +5228,4 @@ if __name__ == '__main__':
     if HEADLESS:
         i = sys.argv.index('--selftest')
         sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else 'selftest_out', sys.argv[i + 2:] or PARTS))
-    App().run()
+    cc_crash.run(lambda: App().run(), NAME, VERSION)

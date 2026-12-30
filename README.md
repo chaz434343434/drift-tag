@@ -30,5 +30,7 @@ If somebody drops out, the CPU drives their car on.
 **Play:** download `DriftTag.exe` from the [latest release](../../releases/latest), or get it with the
 [CC Game Launcher](https://github.com/chaz434343434/cc-game-launcher). It updates itself.
 
+If the game ever crashes, the reason is written to `CC Games\logs\Drift Tag.log` in your user folder. It is never sent anywhere.
+
 From source: make a `.venv` with Python 3.9, `pip install -r requirements.txt`, then `.venv\Scripts\python drifttag.py`.
 Self-test, no window: `drifttag.py --selftest out`. Release: `release.py 1.0.1 "What changed"`.
