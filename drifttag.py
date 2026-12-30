@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""DRIFT TAG - top-down drift tag for up to 10 cars: 4 keyboard layouts, Xbox controllers and CPUs.
+"""DRIFT TAG - top-down drift tag for up to 10 cars: 4 keyboard layouts, Xbox controllers, CPUs and online friends.
 
-Run:       py -3.9 drifttag.py
-Self-test: py -3.9 drifttag.py --selftest OUTDIR [core items duel ten]   (headless, no window; all parts by default)
+Run:       .venv\\Scripts\\python.exe drifttag.py
+Self-test: ... drifttag.py --selftest OUTDIR [core items duel ten online]   (headless, no window; all parts by default)
 """
 import os
 import sys
@@ -13,9 +13,12 @@ if HEADLESS:
     os.environ['SDL_AUDIODRIVER'] = 'dummy'
 os.environ.setdefault('PYGAME_HIDE_SUPPORT_PROMPT', '1')
 
+import ctypes
 import heapq
+import json
 import math
 import random
+import struct
 import time
 import warnings
 
@@ -25,6 +28,8 @@ import pygame
 
 import cc_promo
 import cc_update
+import drift_net as net
+from cc_version import VERSION
 
 W, H = 1280, 800
 HW = 46            # road half width
@@ -117,7 +122,45 @@ def _yard():
     return [rect_loop(110, 115, 1170, 695, 90), poly((300, 115), (980, 695)), poly((980, 115), (300, 695))]
 
 
-# deco: what stands off the road.  grip: how well tyres hold the tarmac (1 = normal).
+def _beach():
+    return [spline([(140, 410), (205, 200), (400, 125), (620, 185), (840, 125), (1070, 185), (1145, 410), (1065, 640), (840, 690),
+                    (620, 620), (400, 690), (205, 635)], True),
+            spline([(620, 185), (575, 300), (620, 410), (665, 520), (620, 620)], False),
+            spline([(140, 410), (380, 380), (620, 410), (860, 440), (1145, 410)], False)]
+
+
+def _farm():
+    return [rect_loop(110, 115, 1170, 695, 80), poly((640, 115), (940, 405), (640, 695), (340, 405), (640, 115)),
+            poly((110, 405), (340, 405)), poly((940, 405), (1170, 405))]
+
+
+def _flower():
+    ang = [k * math.pi / 20 for k in range(41)]
+    petal = [(640 + (415 + 85 * math.cos(6 * a)) * math.cos(a), 405 + (225 + 62 * math.cos(6 * a)) * math.sin(a)) for a in ang]
+    ring = [(640 + 165 * math.cos(a), 405 + 95 * math.sin(a)) for a in ang]
+    return [poly(*petal), poly(*ring), poly((1140, 405), (805, 405)), poly((140, 405), (475, 405)),
+            poly(petal[10], (640, 500)), poly(petal[30], (640, 310))]
+
+
+def _moon():
+    big = [(640 + 520 * math.cos(k * math.pi / 20), 405 + 290 * math.sin(k * math.pi / 20)) for k in range(41)]
+    return [poly(*big), spline([(640, 115), (430, 230), (640, 405), (850, 580), (640, 695)], False),
+            spline([(120, 405), (330, 500), (640, 405), (950, 310), (1160, 405)], False)]
+
+
+def _toys():
+    return [rect_loop(110, 115, 810, 545, 70), rect_loop(470, 265, 1170, 695, 70)]
+
+
+def _swamp():
+    return [spline([(120, 640), (115, 400), (125, 180), (245, 120), (365, 180), (375, 400), (500, 500), (630, 400), (640, 180),
+                    (770, 120), (895, 180), (905, 400), (1030, 480), (1150, 560), (1100, 685), (860, 695), (500, 690),
+                    (210, 700)], True),
+            spline([(770, 120), (1000, 115), (1150, 230), (1160, 420), (1150, 560)], False),
+            spline([(500, 500), (510, 600), (500, 690)], False), poly((365, 180), (640, 180))]
+
+
+# deco: what stands off the road.  grip: how well tyres hold the tarmac (1 = normal).  air: how much longer jumps last.
 MAPS = [
     dict(name='Green Loop', roads=_loop, ramps=4, deco='tree', ndeco=42, grip=1.0, sky=None, pattern='mow',
          note='The classic. Trees and long straights.',
@@ -149,6 +192,38 @@ MAPS = [
          ground=[(174, 138, 94), (160, 124, 84), (143, 109, 74), (125, 94, 63), (107, 80, 55)],
          road=[(140, 140, 142), (128, 128, 131), (116, 116, 120)], edge=(92, 90, 90), dash=(242, 202, 62),
          tuft=[(84, 62, 42), (190, 156, 110), (150, 118, 80)], dust=(176, 142, 100), rut=(98, 72, 48)),
+    dict(name='Sunset Beach', roads=_beach, ramps=5, deco='palm', ndeco=34, grip=.95, sky=None, pattern='sea',
+         note='Island roads. Straying means a swim.',
+         ground=[(248, 220, 160), (240, 206, 144), (230, 190, 128), (216, 172, 112), (198, 152, 98)],
+         road=[(120, 112, 116), (108, 100, 105), (96, 89, 95)], edge=(236, 228, 206), dash=(255, 236, 190),
+         water=[(66, 190, 196), (40, 154, 182), (28, 120, 164), (228, 248, 244)],
+         tuft=[(150, 112, 70), (255, 240, 204), (226, 150, 130)], dust=(244, 216, 160), rut=(178, 136, 88)),
+    dict(name='Pumpkin Farm', roads=_farm, ramps=6, deco='autumn', ndeco=46, grip=.9, sky='leaf', pattern='mow',
+         note='Muddy farm tracks around a diamond.',
+         ground=[(196, 158, 72), (178, 138, 60), (150, 112, 50), (122, 88, 42), (98, 70, 36)],
+         road=[(134, 100, 70), (122, 90, 62), (110, 80, 55)], edge=(84, 60, 40), dash=(168, 132, 94),
+         tuft=[(96, 66, 30), (228, 190, 92), (188, 120, 48)], dust=(150, 112, 72), rut=(84, 58, 34)),
+    dict(name='Candy Lane', roads=_flower, ramps=4, deco='lolly', ndeco=42, grip=1.0, sky=None, pattern='dirt',
+         note='A sugar flower with a ring in the middle.',
+         ground=[(255, 196, 222), (250, 178, 210), (240, 160, 198), (226, 140, 184), (208, 120, 168)],
+         road=[(146, 98, 82), (134, 88, 74), (122, 79, 66)], edge=(255, 250, 244), dash=(255, 236, 244),
+         tuft=[(120, 210, 220), (255, 240, 130), (255, 255, 255)], dust=(255, 224, 238), rut=(190, 100, 146)),
+    dict(name='Moon Base', roads=_moon, ramps=6, deco='rock', ndeco=36, grip=.75, sky='star', pattern='crater', air=1.7,
+         note='Low gravity: every jump goes on and on.',
+         ground=[(150, 152, 164), (134, 136, 149), (117, 119, 133), (101, 103, 117), (86, 88, 102)],
+         road=[(74, 78, 96), (66, 70, 87), (58, 62, 78)], edge=(120, 214, 236), dash=(236, 240, 250),
+         tuft=[(70, 72, 86), (178, 180, 192), (140, 142, 156)], dust=(184, 186, 198), rut=(82, 84, 98), night=True),
+    dict(name='Toy Box', roads=_toys, ramps=5, deco='block', ndeco=30, grip=1.0, sky=None, pattern='carpet',
+         note='Two loops that cross on the playroom rug.',
+         ground=[(96, 150, 206), (84, 136, 192), (74, 122, 178), (66, 110, 164), (58, 98, 150)],
+         road=[(92, 90, 98), (82, 80, 88), (72, 70, 78)], edge=(250, 214, 92), dash=(255, 255, 255),
+         tuft=None, dust=(196, 214, 236), rut=(56, 92, 140)),
+    dict(name='Swamp Switchback', roads=_swamp, ramps=4, deco='mushroom', ndeco=40, grip=.7, sky='rain', pattern='sea',
+         note='A slippery snake through the mud.',
+         ground=[(112, 126, 72), (98, 112, 64), (84, 97, 56), (70, 82, 50), (58, 69, 44)],
+         road=[(104, 92, 78), (94, 82, 70), (84, 73, 62)], edge=(62, 56, 44), dash=(150, 140, 110),
+         water=[(66, 100, 78), (52, 84, 72), (40, 68, 62), (112, 146, 92)],
+         tuft=[(44, 58, 34), (150, 166, 86), (96, 116, 56)], dust=(116, 106, 78), rut=(60, 56, 38)),
 ]
 
 
@@ -209,6 +284,9 @@ def place_deco(m, seed):
             continue
         if k == 'building':
             hx, hy, r, tall = rnd.randrange(18, 48, 2), rnd.randrange(14, 34, 2), 3, rnd.randrange(8, 18)
+        elif k == 'block':
+            hx, hy = rnd.choice([(16, 14), (20, 16), (30, 14), (14, 24)])
+            r, tall = 3, rnd.choice((8, 10, 16))
         elif k == 'container':
             hx, hy, r = rnd.choice([(28, 11), (28, 11), (12, 26)]) + (3,)
             tall = rnd.choice((7, 7, 13))
@@ -216,7 +294,13 @@ def place_deco(m, seed):
             hx = hy = 0
             r = rnd.uniform(12, 22) * (.8 if k == 'cactus' else 1)
             if k == 'cactus' and rnd.random() < .35 or k == 'rock' and rnd.random() < .4:
-                k = 'rock' if k == 'cactus' else 'snag'
+                k = 'rock' if k == 'cactus' else 'snag' if m['pattern'] == 'lava' else 'rock'
+            elif k == 'autumn' and rnd.random() < .45:
+                k, r = 'pumpkin', rnd.uniform(12, 17)
+            elif k == 'lolly' and rnd.random() < .4:
+                k, r = 'gumdrop', rnd.uniform(13, 19)
+            elif k == 'mushroom' and rnd.random() < .3:
+                k = 'snag'
         gap = HW + (14 if hx else 26)
         if hx:                                   # the whole footprint, and the roof drawn above it, must clear the road
             pts = [(x + sx * hx, y + sy) for sx in (-1, -.5, 0, .5, 1) for sy in (-hy - tall * 2, -hy, 0, hy)]
@@ -445,6 +529,12 @@ KB_HELP = [('WASD', 'Space drift   L-Shift boost   E item'),
            ('Xbox', 'RT gas   LT brake   stick steer   B/RB drift   X/LB boost   Y item   Menu pause')]
 
 
+# online everybody has a keyboard to themselves, so everybody gets WASD (the arrow keys work too)
+SOLO = dict(u=[K.K_w, K.K_UP], d=[K.K_s, K.K_DOWN], l=[K.K_a, K.K_LEFT], r=[K.K_d, K.K_RIGHT],
+            hb=[K.K_SPACE, K.K_RCTRL, K.K_SLASH], b=[K.K_LSHIFT, K.K_RSHIFT, K.K_PERIOD],
+            use=[K.K_e, K.K_q, K.K_RETURN, K.K_KP_ENTER])
+
+
 class Inp:
     __slots__ = ('t', 's', 'hb', 'b')
 
@@ -469,11 +559,19 @@ SKILLS = ['easy', 'normal', 'hard']
 class Car:
     def __init__(self, i, col, name, ctrl):
         self.i, self.col, self.name, self.ctrl = i, col, name, ctrl     # ctrl: ('kb', layout) ('pad', id) ('cpu', skill)
-        self.ai = AI(*SKILL[ctrl[1]]) if ctrl[0] == 'cpu' else None
+        self.ai, self.k = None, 1.0                  # k: top speed factor
+        self.gone = False                            # an online friend who left: the CPU drives on
+        if ctrl[0] == 'cpu':
+            self.take_wheel(ctrl[1])
         self.wins = self.tags = 0
         self.pts = self.rpts = self.rtime = 0.0     # secret danger points: total, this round, seconds spent running
         self.alive = True
         self.reset(0, 0, 0)
+
+    def take_wheel(self, skill):
+        """Let the CPU drive this car."""
+        self.ctrl, self.ai = ('cpu', skill), AI(*SKILL[skill])
+        self.k = SKILL[skill][0]
 
     def reset(self, x, y, a):
         self.x, self.y, self.a = x, y, a
@@ -489,6 +587,7 @@ class Car:
         self.inp = Inp()
         self.rw = None
         self.on_road = True
+        self.ox = self.oy = self.oa = 0.0            # online: how far off its true place the car is drawn
         if self.ai:
             self.ai.reset()
 
@@ -645,6 +744,33 @@ class Sound:
 
 
 # ------------------------------------------------------------------ game
+PHASES = ['count', 'play', 'roundEnd', 'over']
+NET_TIMERS = ('air', 'airmax', 'frz', 'ghost', 'shock', 'spin', 'nitro', 'ramp_cd', 'ice', 'shield', 'mag', 'big', 'slow', 'clock')
+NET_HEAD = struct.Struct('>BBBHHHHB')
+NET_CAR = struct.Struct('>HHHhhbbBBB14H')
+NET_ROCKET, NET_TWIST, NET_OIL = struct.Struct('>HHHBBH'), struct.Struct('>HHHHB'), struct.Struct('>HHH')
+
+
+def u16(v):
+    return max(0, min(65535, int(v)))
+
+
+def i16(v):
+    return max(-32768, min(32767, int(v)))
+
+
+def pos16(v):
+    return u16((v + 100) * 40 + .5)
+
+
+def un16(v):
+    return v / 40 - 100
+
+
+def ang16(a):
+    return int(a / (2 * math.pi) * 65536) % 65536
+
+
 class Fx:
     """One short-lived visual effect (drawn by App.draw_fx). t < 0 means it has not started yet."""
     __slots__ = ('kind', 'x', 'y', 't', 'dur', 'col', 'a', 'car', 'top')
@@ -665,6 +791,10 @@ class Game:
         self.rumble = lambda car, lo, hi, ms: None
         self.stats = {'jumps': 0, 'tags': 0, 'used': {}, 'pickups': 0, 'grass': 0.0, 'spins': 0, 'rounds': 0, 'blocks': 0}
         self.shake = 0.0
+        self.tell = None         # online host: called with every effect, so friends see it too
+        self.quiet = False       # no effects at all (while replaying)
+        self.replay = False
+        self.own = None          # seat whose own game already shows this effect (jumps, landings, bumps)
         self.start_demo()
 
     # ---- flow
@@ -674,17 +804,48 @@ class Game:
     def banner(self, t, sub, col, life):
         if not self.demo:
             self.ban = [t, sub, col, life, life]
+            self.note('n', t, sub, col, life)
+
+    def mine(self, c):
+        """Is this car driven on this computer?"""
+        return not c.ai if self.me is None else c.i == self.me
+
+    def note(self, *ev, only=None):
+        if self.tell and not self.demo and not self.quiet:
+            self.tell([-1 if self.own is None else self.own, *ev], only)
+
+    def play(self, name, only=None):
+        if self.quiet:
+            return
+        if only is None or self.mine(only):
+            self.snd.play(name)
+        self.note('s', name, only=only)
+
+    def buzz(self, c, lo, hi, ms):
+        if self.quiet:
+            return
+        self.rumble(c, lo, hi, ms)
+        self.note('z', lo, hi, ms, only=c)
+
+    def fx(self, kind, x, y, dur, col, a=None, car=None, top=True, delay=0.0):
+        if self.quiet:
+            return
+        self.fxs.append(Fx(kind, x, y, dur, col, a, car, top, delay))
+        self.note('f', kind, round(x), round(y), dur, col, a, None if car is None else car.i, top, round(delay, 2))
 
     def start_demo(self):
         self.demo, self.duel, self.winner, self.why_it = True, False, None, ''
+        self.remote, self.me = False, None
         self.cars = [Car(i, COLORS[i], 'CPU', ('cpu', 'normal')) for i in range(5)]
         self.round, self.next_it = 0, None
         self.next_round()
 
-    def start_match(self, slots, skill, first_it=None, gift=None):
+    def start_match(self, slots, skill, first_it=None, gift=None, names=None, me=None):
         """slots: ('kb', layout) / ('pad', instance id) / ('cpu', None), in seat order.
-        first_it: seat that starts as IT.  gift: (seat, power-up) for the winner of the last game."""
+        first_it: seat that starts as IT.  gift: (seat, power-up) for the winner of the last game.
+        Online: slots are ('net', player id), names maps them to names, me is the seat on this computer."""
         self.demo, self.winner = False, None
+        self.remote, self.me = False, me
         ncpu = sum(1 for k, _ in slots if k == 'cpu')
         cars, hn, cn = [], 0, 0
         for i, (kind, key) in enumerate(slots):
@@ -693,7 +854,7 @@ class Game:
                 cars.append(Car(i, COLORS[i], f'CPU{cn}' if ncpu > 1 else 'CPU', ('cpu', skill)))
             else:
                 hn += 1
-                cars.append(Car(i, COLORS[i], f'P{hn}', (kind, key)))
+                cars.append(Car(i, COLORS[i], (names or {}).get((kind, key)) or f'P{hn}', (kind, key)))
         self.cars = cars
         self.duel = len(cars) == 2
         self.round = 0
@@ -736,7 +897,7 @@ class Game:
             if w.wins >= WIN_ROUNDS:
                 self.winner = max(self.cars, key=lambda c: (c.pts, c.wins))
             self.banner(f'{w.name} takes it', f'{self.it.name} was IT at the buzzer and loses this round\'s points', w.col, 2.8)
-            self.snd.play('win')
+            self.play('win')
         else:
             out = self.it
             for c in self.alive():
@@ -755,13 +916,14 @@ class Game:
                 self.next_it, self.why_it = shy, 'stayed furthest away'
                 self.banner(f'{out.name} is OUT', f'{len(left)} left. {shy.name} kept the furthest from IT, so is IT next!',
                             out.col, 2.8)
-            self.rumble(out, 1, 1, 600)
-            self.snd.play('out')
+            self.buzz(out, 1, 1, 600)
+            self.play('out')
 
     def do_tag(self, n):
         o = self.it
         self.it = n
         n.frz, self.tag_cd, self.flash = 2.0, 2.3, .22
+        self.note('w', .22)
         n.ghost = 0.0
         o.tags += 1
         self.stats['tags'] += 1
@@ -770,11 +932,11 @@ class Game:
         self.burst(x, y, 30, [n.col, WHITE], 50, 230, 4, -3, .7)
         self.ring(x, y, 6, 90, .45, n.col, 5)
         self.ring(x, y, 4, 60, .35, WHITE, 3, delay=.06)
-        self.fxs.append(Fx('star', x, y, .22, WHITE, 46))
+        self.fx('star', x, y, .22, WHITE, 46)
         self.kick(5)
-        self.snd.play('tag')
-        self.rumble(n, .9, .9, 350)
-        self.rumble(o, .3, .5, 150)
+        self.play('tag')
+        self.buzz(n, .9, .9, 350)
+        self.buzz(o, .3, .5, 150)
 
     def open_to(self, c, o):
         return not (o.ghost > 0 or o.air > 0 or o.shield > 0)
@@ -813,33 +975,39 @@ class Game:
 
     # ---- effects
     def kick(self, k):
-        if not self.demo:
+        if not self.demo and not self.quiet:
             self.shake = min(9.0, max(self.shake, k))
+            if self.own is None:
+                self.note('k', k)
 
     def ring(self, x, y, r0, r1, dur, col, w=3, top=False, delay=0.0):
-        self.fxs.append(Fx('ring', x, y, dur, col, (r0, r1, w), None, top, delay))
+        self.fx('ring', x, y, dur, col, (r0, r1, w), None, top, delay)
 
-    def burst(self, x, y, n, cols, s0, s1, r=4, dr=-4, life=.6, alpha=255):
+    def burst(self, x, y, n, cols, s0, s1, r=4, dr=-4, life=.6, alpha=255, a0=0.0, spread=math.pi):
+        """n particles flying from (x, y), in every direction or within spread of a0."""
+        if self.quiet:
+            return
+        self.note('b', round(x), round(y), n, cols, s0, s1, r, dr, life, alpha, round(a0, 2), round(spread, 2))
         for _ in range(n):
             if len(self.parts) > 700:
                 return
-            a, s, l = random.uniform(0, 6.3), random.uniform(s0, s1), life * random.uniform(.6, 1.1)
+            a, s, l = a0 + random.uniform(-spread, spread), random.uniform(s0, s1), life * random.uniform(.6, 1.1)
             self.parts.append([x, y, math.cos(a) * s, math.sin(a) * s, r, dr, l, l, random.choice(cols), alpha])
 
     def boom(self, x, y, r):
         """Explosion: flash, fireball, smoke, two shock rings."""
-        self.fxs.append(Fx('star', x, y, .18, WHITE, r * 1.1))
-        self.fxs.append(Fx('ball', x, y, .4, FIRE[1], r * .8))
+        self.fx('star', x, y, .18, WHITE, r * 1.1)
+        self.fx('ball', x, y, .4, FIRE[1], r * .8)
         self.ring(x, y, 8, r * 1.7, .45, FIRE[1], 5)
         self.ring(x, y, 4, r * 1.2, .4, WHITE, 3, delay=.07)
         self.burst(x, y, 26, FIRE, 60, 300, 6, -6, .7)
         self.burst(x, y, 12, [(70, 66, 66), (96, 92, 90)], 20, 90, 7, 12, 1.1, 170)
         self.kick(7)
-        self.snd.play('boom')
+        self.play('boom')
 
     def pop(self, c, kind):
         if not self.demo:
-            self.fxs.append(Fx('pop', c.x, c.y, 1.0, ITEM[kind][1], kind, c))
+            self.fx('pop', c.x, c.y, 1.0, ITEM[kind][1], kind, c)
 
     def blocked(self, c):
         """True when c shrugs an attack off (ghost, or a shield that pops)."""
@@ -850,23 +1018,24 @@ class Game:
             self.stats['blocks'] += 1
             self.ring(c.x, c.y, 26, 80, .4, ITEM['shield'][1], 4, top=True)
             self.burst(c.x, c.y, 22, [ITEM['shield'][1], WHITE], 90, 240, 3, -3, .5)
-            self.snd.play('shield')
+            self.play('shield')
             return True
         return False
 
     # ---- items
     def launch(self, c, dur, jet=True):
         """Into the air, with a blast from underneath when jet is on."""
+        dur *= MAP.get('air', 1)
         c.air = c.airmax = dur
         c.jet = jet
         c.ramp_cd = dur + .3
         self.stats['jumps'] += 1
-        self.snd.play('jump')
-        self.rumble(c, .2, .4, 120)
+        self.play('jump')
+        self.buzz(c, .2, .4, 120)
         if jet:
             fx, fy = math.cos(c.a), math.sin(c.a)
-            self.fxs.append(Fx('star', c.x, c.y, .16, FIRE[0], 34, top=False))
-            self.fxs.append(Fx('ball', c.x, c.y, .28, FIRE[2], 24, top=False))
+            self.fx('star', c.x, c.y, .16, FIRE[0], 34, top=False)
+            self.fx('ball', c.x, c.y, .28, FIRE[2], 24, top=False)
             self.ring(c.x, c.y, 8, 74, .4, FIRE[1], 5)
             self.ring(c.x, c.y, 4, 50, .35, WHITE, 3, delay=.05)
             self.burst(c.x - fx * 6, c.y - fy * 6, 18, FIRE, 60, 210, 4, -5, .45)
@@ -880,7 +1049,7 @@ class Game:
         c.vy += dy / d * force
         if c.air <= 0:
             self.launch(c, hop, False)
-        self.rumble(c, 1, .7, 350)
+        self.buzz(c, 1, .7, 350)
 
     def use_item(self, c):
         it = c.item
@@ -900,36 +1069,35 @@ class Game:
         if it == 'nitro':
             c.boost, c.nitro = 1.0, 1.5
             bx, by = c.x - fx * 18, c.y - fy * 18
-            self.fxs.append(Fx('star', bx, by, .18, FIRE[0], 32))
+            self.fx('star', bx, by, .18, FIRE[0], 32)
             for k in range(3):
                 self.ring(bx - fx * k * 16, by - fy * k * 16, 4, 34 - k * 7, .35, FIRE[min(3, k + 1)], 3, delay=k * .05)
-            for _ in range(22):
-                a, s = c.a + math.pi + random.uniform(-.5, .5), random.uniform(120, 340)
-                self.parts.append([bx, by, math.cos(a) * s, math.sin(a) * s, 5, -6, .5, .5, random.choice(FIRE), 255])
+            self.burst(bx, by, 22, FIRE, 120, 340, 5, -6, .55, 255, c.a + math.pi, .5)
             self.kick(3)
-            self.snd.play('nitro')
-            self.rumble(c, .4, .2, 500)
+            self.play('nitro')
+            self.buzz(c, .4, .2, 500)
         elif it == 'oil':
             x, y = c.x - fx * 28, c.y - fy * 28
             self.oils.append([x, y, 14.0, c.i, 1.0])
             self.burst(x, y, 16, [(20, 20, 28), (44, 42, 62), (96, 84, 140)], 40, 150, 4, -5, .5)
-            self.snd.play('oil')
+            self.play('oil')
         elif it == 'ghost':
             c.ghost = 3.0
             for k in range(3):
                 self.ring(c.x, c.y, 50 - k * 12, 6, .4, col, 2, top=True, delay=k * .07)      # sucked inwards
             self.burst(c.x, c.y, 16, [(225, 235, 255), (180, 190, 240)], 20, 80, 5, 6, .9, 120)
-            self.snd.play('ghost')
+            self.play('ghost')
         elif it == 'shock':
             if o:
                 if not self.blocked(o):
                     o.shock = 2.2
-                    self.rumble(o, .8, .8, 400)
+                    self.buzz(o, .8, .8, 400)
                 self.bolts.append([c, o, .7, .7])          # stays hooked to both cars
-                self.fxs.append(Fx('tint', 0, 0, .18, (150, 200, 255), 70))
-                self.fxs.append(Fx('star', o.x, o.y, .2, WHITE, 40, o))
+                self.note('l', c.i, o.i, .7)
+                self.fx('tint', 0, 0, .18, (150, 200, 255), 70)
+                self.fx('star', o.x, o.y, .2, WHITE, 40, o)
             self.kick(4)
-            self.snd.play('zap')
+            self.play('zap')
         elif it == 'spring':
             self.launch(c, .85)
             for k in range(3):
@@ -937,12 +1105,10 @@ class Game:
             self.kick(3)
         elif it == 'rocket':
             self.rockets.append([c.x + fx * 16, c.y + fy * 16, c.a, c, o, 4.0])
-            for _ in range(12):
-                a, s = c.a + math.pi + random.uniform(-.7, .7), random.uniform(40, 160)
-                self.parts.append([c.x, c.y, math.cos(a) * s, math.sin(a) * s, 5, 8, .7, .7, (200, 196, 190), 170])
-            self.snd.play('rocket')
+            self.burst(c.x, c.y, 12, [(200, 196, 190)], 40, 160, 5, 8, .75, 170, c.a + math.pi, .7)
+            self.play('rocket')
         elif it == 'blast':
-            self.fxs.append(Fx('star', c.x, c.y, .2, WHITE, 60, c))
+            self.fx('star', c.x, c.y, .2, WHITE, 60, c)
             for k in range(4):
                 self.ring(c.x, c.y, 10, 190 - k * 24, .5, col if k % 2 == 0 else WHITE, 6 - k, delay=k * .06)
             self.burst(c.x, c.y, 30, [col, WHITE, MAP['dust']], 120, 380, 4, -4, .6)
@@ -951,14 +1117,14 @@ class Game:
                 if d < 180 and not self.blocked(q):
                     self.knock(q, c.x, c.y, 460 - d * 1.2)
             self.kick(7)
-            self.snd.play('boom')
+            self.play('boom')
         elif it == 'shield':
             c.shield = 7.0
             self.ring(c.x, c.y, 60, 26, .3, col, 4, top=True)
-            self.snd.play('shield')
+            self.play('shield')
         elif it == 'magnet':
             c.mag = 2.2
-            self.snd.play('magnet')
+            self.play('magnet')
         elif it == 'swap':
             if c is self.it:              # land where the most cars are
                 q = max(others, key=lambda q: sum(math.hypot(q.x - r.x, q.y - r.y) < 260 for r in others) + random.random())
@@ -968,7 +1134,7 @@ class Game:
             if self.blocked(q):
                 q = None
             if q:
-                self.fxs.append(Fx('trail', c.x, c.y, .5, col, (q.x, q.y)))
+                self.fx('trail', c.x, c.y, .5, col, (q.x, q.y))
                 for a in ('x', 'y', 'a', 'vx', 'vy'):
                     va, vb = getattr(c, a), getattr(q, a)
                     setattr(c, a, vb)
@@ -977,42 +1143,42 @@ class Game:
                     z.rw = None
                     if z.ai:
                         z.ai.reset()
-                    self.fxs.append(Fx('beam', z.x, z.y, .55, col, 30))
+                    self.fx('beam', z.x, z.y, .55, col, 30)
                     self.ring(z.x, z.y, 40, 6, .35, WHITE, 3, top=True)
                     self.burst(z.x, z.y, 14, [col, WHITE], 40, 170, 3, -3, .6)
                 self.tag_cd = max(self.tag_cd, .6)
-            self.snd.play('swap')
+            self.play('swap')
         elif it == 'freeze':
-            self.fxs.append(Fx('spikes', c.x, c.y, .7, col, [(random.uniform(0, 6.3), random.uniform(60, 165))
-                                                             for _ in range(26)], top=False))
+            self.fx('spikes', c.x, c.y, .7, col, [(round(random.uniform(0, 6.3), 2), random.randrange(60, 165))
+                                                  for _ in range(26)], top=False)
             self.ring(c.x, c.y, 10, 175, .45, col, 6)
             self.ring(c.x, c.y, 6, 150, .45, WHITE, 3, delay=.06)
             self.burst(c.x, c.y, 30, [col, WHITE], 60, 260, 3, -2, .9)
             for q in others:
                 if math.hypot(q.x - c.x, q.y - c.y) < 170 and not self.blocked(q):
                     q.ice = 1.4
-                    self.rumble(q, .6, .9, 500)
+                    self.buzz(q, .6, .9, 500)
             self.kick(3)
-            self.snd.play('freeze')
+            self.play('freeze')
         elif it == 'giant':
             c.big = 5.0
             for k in range(3):
                 self.ring(c.x, c.y, 8, 90 - k * 18, .4, col, 5 - k, delay=k * .06)
             self.kick(4)
-            self.snd.play('grow')
+            self.play('grow')
         elif it == 'slow':
             for q in others:
                 if q.ghost <= 0:
                     q.slow = 3.0
             c.clock = 3.0
-            self.fxs.append(Fx('tint', 0, 0, 3.0, (110, 50, 200), 62))
+            self.fx('tint', 0, 0, 3.0, (110, 50, 200), 62)
             for k in range(3):
                 self.ring(c.x, c.y, 10, 900, .9, col, 5 - k, delay=k * .12)
-            self.snd.play('slow')
+            self.play('slow')
         elif it == 'tornado':
             self.twisters.append([c.x + fx * 40, c.y + fy * 40, c.a, 6.0, c])
             self.burst(c.x + fx * 40, c.y + fy * 40, 18, [col, MAP['dust']], 40, 170, 5, 6, .8, 150)
-            self.snd.play('wind')
+            self.play('wind')
 
     def step_items(self, dt):
         """Everything power-ups leave running: rockets, tornadoes, magnets."""
@@ -1033,6 +1199,9 @@ class Game:
                 self.parts.append([r[0] - math.cos(r[2]) * 9, r[1] - math.sin(r[2]) * 9, random.uniform(-14, 14),
                                    random.uniform(-14, 14), 4, -4 if hot else 9, .3 if hot else .7, .3 if hot else .7,
                                    random.choice(FIRE) if hot else (190, 186, 182), 255 if hot else 150])
+            if self.remote:                       # the host decides what it hits
+                keep.append(r)
+                continue
             hit = next((q for q in al if q is not r[3] and (q.x - r[0]) ** 2 + (q.y - r[1]) ** 2 < 22 ** 2 and
                         (q is o or q.ghost <= 0)), None)
             if hit or r[5] <= 0 or not (-20 < r[0] < W + 20 and -20 < r[1] < H + 20):
@@ -1056,7 +1225,7 @@ class Game:
                 a = random.uniform(0, 6.3)
                 self.parts.append([w[0] + math.cos(a) * 22, w[1] + math.sin(a) * 14, -math.sin(a) * 110, math.cos(a) * 70 - 20,
                                    3, 4, .5, .5, MAP['dust'], 170])
-            for q in al:
+            for q in () if self.remote else al:
                 if q is w[4] or q.air > 0 or q.ramp_cd > 0 or (q.x - w[0]) ** 2 + (q.y - w[1]) ** 2 > 30 ** 2:
                     continue
                 if self.blocked(q):
@@ -1067,8 +1236,17 @@ class Game:
                 self.launch(q, .8, False)
                 q.spin, q.spin_dir = 1.3, random.choice((-1, 1))
                 self.ring(q.x, q.y, 6, 60, .4, ITEM['tornado'][1], 4)
-                self.rumble(q, .9, .6, 600)
+                self.buzz(q, .9, .6, 600)
         self.twisters = [w for w in self.twisters if w[3] > 0]
+        for c in al:
+            if (c.nitro > 0 or c.ghost > 0 or c.slow > 0 or c.air > 0 or c.bst) and not self.demo:
+                c.after -= dt                                      # ghostly copies left behind
+                if c.after <= 0 and c.vx * c.vx + c.vy * c.vy > 80 ** 2:
+                    c.after = .05
+                    col = (WHITE if c.ghost > 0 else ITEM['slow'][1] if c.slow > 0 else FIRE[2] if c.nitro > 0 else c.col)
+                    self.fxs.append(Fx('after', c.x, c.y, .28, col, (c.a, c.z), top=False))
+
+    def magnets(self, al, dt):
         for c in al:
             if c.mag > 0:
                 c.mag -= dt
@@ -1082,12 +1260,6 @@ class Game:
                         f = (620 if pull else -760) * (1 - d / 340) * dt
                         q.vx += dx / d * f
                         q.vy += dy / d * f
-            if (c.nitro > 0 or c.ghost > 0 or c.slow > 0 or c.air > 0 or c.bst) and not self.demo:
-                c.after -= dt                                      # ghostly copies left behind
-                if c.after <= 0 and c.vx * c.vx + c.vy * c.vy > 80 ** 2:
-                    c.after = .05
-                    col = (WHITE if c.ghost > 0 else ITEM['slow'][1] if c.slow > 0 else FIRE[2] if c.nitro > 0 else c.col)
-                    self.fxs.append(Fx('after', c.x, c.y, .28, col, (c.a, c.z), top=False))
 
     # ---- CPU
     def think(self, c, o, dt):
@@ -1287,13 +1459,15 @@ class Game:
             c.slip, c.bst, c.rw = 0, False, None
             if c.air <= 0:
                 c.air = 0
+                self.own = c.i
                 if not self.demo:
-                    self.snd.play('land')
-                self.rumble(c, .5, .2, 120)
+                    self.play('land')
+                self.buzz(c, .5, .2, 120)
                 self.ring(c.x, c.y, 8, 56, .32, (232, 226, 210), 4)          # thump
                 self.burst(c.x, c.y, 14, [MAP['dust'], (214, 208, 196)], 60, 170, 5, 10, .5, 160)
-                if not c.ai:
+                if self.mine(c):
                     self.kick(3)
+                self.own = None
             return
         d0 = df(c.x, c.y)
         road = d0 < HW
@@ -1314,7 +1488,7 @@ class Game:
         fx, fy = math.cos(c.a), math.sin(c.a)
         vf = c.vx * fx + c.vy * fy
         vl = -c.vx * fy + c.vy * fx
-        top = TOP * (1.05 if c is self.it and self.phase == 'play' else 1) * (c.ai.k if c.ai else 1)
+        top = TOP * (1.05 if c is self.it and self.phase == 'play' else 1) * c.k
         top *= (1 if road or c.big > 0 else grass_top(gr)) * (.5 if c.shock > 0 else 1)
         if p.t > 0:
             if vf < top:
@@ -1378,17 +1552,21 @@ class Game:
                 if vn < 0:
                     c.vx, c.vy = (c.vx - ux * vn * 1.4) * .85, (c.vy - uy * vn * 1.4) * .85
                     if vn < -130 and not self.demo:
-                        self.snd.play('bump')
-                        self.rumble(c, .8, .4, 160)
+                        self.own = c.i
+                        self.play('bump')
+                        self.buzz(c, .8, .4, 160)
                         self.burst(c.x - ux * 10, c.y - uy * 10, 8, [MAP['dust'], WHITE], 40, 130, 3, -3, .4)
+                        self.own = None
         if c.ramp_cd <= 0 and sp > 110:
             for rx, ry, ra in RAMPS:
                 dx, dy = c.x - rx, c.y - ry
                 if abs(dx * math.cos(ra) + dy * math.sin(ra)) < 11 and abs(-dx * math.sin(ra) + dy * math.cos(ra)) < HW:
+                    self.own = c.i
                     self.launch(c, max(.35, min(.62, .3 + sp / 900)))
+                    self.own = None
                     c.boost = min(1.0, c.boost + .15)
                     break
-        if c.spin <= 0:
+        if c.spin <= 0 and not self.remote:
             for ol in self.oils:
                 if (ol[3] != c.i or ol[4] <= 0) and (c.x - ol[0]) ** 2 + (c.y - ol[1]) ** 2 < 22 ** 2 and c.ghost <= 0:
                     if self.blocked(c):
@@ -1396,10 +1574,10 @@ class Game:
                         break
                     c.spin, c.spin_dir = 1.0, random.choice((-1, 1))
                     self.stats['spins'] += 1
-                    self.snd.play('oil')
-                    self.rumble(c, .6, .6, 700)
+                    self.play('oil')
+                    self.buzz(c, .6, .6, 700)
                     break
-        if self.phase == 'play' and c.item is None:
+        if self.phase == 'play' and c.item is None and not self.remote:
             for s in self.spots:
                 if s[2] <= 0 and (c.x - s[0]) ** 2 + (c.y - s[1]) ** 2 < 24 ** 2:
                     c.item, c.held, s[2] = random.choices(ITEMS, ITEM_W)[0], 0.0, 7.0
@@ -1409,11 +1587,13 @@ class Game:
                     self.ring(s[0], s[1], 6, 58, .4, col, 4)
                     self.ring(s[0], s[1], 4, 36, .3, WHITE, 2, delay=.05)
                     self.burst(s[0], s[1], 16, [(255, 214, 96), col, WHITE], 60, 190, 4, -4, .5)
-                    if not c.ai:
-                        self.snd.play('pick')
+                    if c.ctrl[0] != 'cpu':
+                        self.play('pick', only=c)
                     break
         if c.item:
             c.held += dt
+        if self.replay:
+            return
         rx, ry = c.x - fx * 11, c.y - fy * 11
         w = ((rx - fy * 7, ry + fx * 7), (rx + fy * 7, ry - fx * 7))
         if road:
@@ -1450,19 +1630,19 @@ class Game:
                 why = f' ({self.why_it})' if self.why_it and not self.demo and (self.round == 1 or not self.duel) else ''
                 self.banner(str(n), f'{self.it.name} is IT{why} - {sub}', self.it.col, .9)
                 if not self.demo:
-                    self.snd.play('beep')
+                    self.play('beep')
             if self.phase_t <= 0:
                 self.phase = 'play'
                 self.it.frz = 1.5
                 self.banner('GO!', '', YEL, .8)
                 if not self.demo:
-                    self.snd.play('go')
+                    self.play('go')
         elif self.phase == 'play':
             was = math.ceil(self.time_left)
             self.time_left -= dt
             self.score(dt)
             if not self.demo and self.time_left <= 10 and math.ceil(self.time_left) != was and self.time_left > 0:
-                self.snd.play('tick')
+                self.play('tick')
             if self.time_left <= 0:
                 self.time_left = 0
                 self.end_round()
@@ -1481,6 +1661,14 @@ class Game:
             if self.ban[3] <= 0:
                 self.ban = None
         al = self.alive()
+        self.drive(al, dt, inputs)
+        if self.phase == 'play':
+            self.step_items(dt)
+            self.magnets(al, dt)
+        self.collide(al)
+        self.fade(al, dt)
+
+    def drive(self, al, dt, inputs):
         for c in al:
             if c.slow > 0:
                 c.slow -= dt
@@ -1491,8 +1679,8 @@ class Game:
             else:
                 c.inp = inputs(c)
             self.step(c, dt * (.45 if c.slow > 0 else 1))
-        if self.phase == 'play':
-            self.step_items(dt)
+
+    def collide(self, al):
         for i in range(len(al)):
             a = al[i]
             for j in range(i + 1, len(al)):
@@ -1520,7 +1708,7 @@ class Game:
                     b.vy += ny * jj * kb
                     if rv < -90 and not self.demo:
                         self.burst((a.x + b.x) / 2, (a.y + b.y) / 2, 6, [WHITE, FIRE[1]], 60, 190, 2, -2, .3)
-                if self.phase == 'play' and self.tag_cd <= 0 and self.it.frz <= 0 and self.it.ice <= 0 and self.it in (a, b):
+                if not self.remote and self.phase == 'play' and self.tag_cd <= 0 and self.it.frz <= 0 and self.it.ice <= 0 and self.it in (a, b):
                     n = b if self.it is a else a
                     if n.shield > 0:                      # the bubble takes the tag and throws IT back
                         self.blocked(n)
@@ -1528,6 +1716,9 @@ class Game:
                         self.knock(self.it, n.x, n.y, 300, .3)
                     else:
                         self.do_tag(n)
+
+    def fade(self, al, dt):
+        """Everything that only runs out or flies about."""
         for s in self.spots:
             s[2] -= dt
         for ol in self.oils:
@@ -1555,7 +1746,6 @@ class Game:
             q[6] -= dt
         self.parts = [q for q in self.parts if q[6] > 0]
 
-
     def score(self, dt):
         """Secret danger points: the closer to IT you drive, the faster they come. A frozen IT is worth nothing."""
         it = self.it
@@ -1566,6 +1756,175 @@ class Game:
             d = math.hypot(c.x - it.x, c.y - it.y)
             if d < NEAR and it.frz <= 0 and it.ice <= 0:
                 c.rpts += dt * PT_RATE * min(1.0, (1 - d / NEAR) * 1.12)
+
+    # ---- online: what the host sends, and what a friend's game makes of it
+    def pack_net(self):
+        """The whole moving world in about 550 bytes. Danger points are left out: they stay secret until the end."""
+        cs = self.cars
+        out = [NET_HEAD.pack(self.round & 255, PHASES.index(self.phase), self.it.i, sum(1 << c.i for c in cs if c.alive),
+                             u16(self.time_left * 100), u16(self.phase_t * 1000),
+                             sum(1 << k for k, s in enumerate(self.spots) if s[2] <= 0) & 0xffff, len(cs))]
+        for c in cs:
+            p = c.inp
+            out.append(NET_CAR.pack(
+                pos16(c.x), pos16(c.y), ang16(c.a), i16(c.vx * 20), i16(c.vy * 20), round(p.t * 127), round(p.s * 127),
+                (1 if p.hb else 0) | (2 if p.b else 0) | (4 if c.jet else 0) | (8 if c.bst else 0) | (16 if c.spin_dir > 0 else 0),
+                int(max(0, min(1, c.boost)) * 255), 255 if c.item is None else ITEMS.index(c.item),
+                *(u16(getattr(c, a) * 1000) for a in NET_TIMERS)))
+        rk, tw, ol = self.rockets[:12], self.twisters[:12], self.oils[-24:]
+        out.append(bytes((len(rk), len(tw), len(ol))))
+        out += [NET_ROCKET.pack(pos16(r[0]), pos16(r[1]), ang16(r[2]), r[3].i, 255 if r[4] is None else r[4].i, u16(r[5] * 1000)) for r in rk]
+        out += [NET_TWIST.pack(pos16(w[0]), pos16(w[1]), ang16(w[2]), u16(w[3] * 1000), w[4].i) for w in tw]
+        out += [NET_OIL.pack(pos16(o[0]), pos16(o[1]), u16(o[2] * 1000)) for o in ol]
+        return b''.join(out)
+
+    def start_remote(self, rows, duel):
+        """Get ready to show the host's match. rows: (name, ctrl, speed factor, wins)."""
+        self.start_demo()
+        self.demo, self.remote, self.duel, self.round = False, True, duel, -1
+        self.cars = []
+        for i, (name, ctrl, k, wins) in enumerate(rows):
+            c = Car(i, COLORS[i], name, ctrl)
+            c.ai, c.k, c.wins = None, k, wins
+            c.rem = Inp()
+            self.cars.append(c)
+        self.it = self.cars[0]
+        self.parts, self.oils, self.bolts, self.fxs, self.rockets, self.twisters = [], [], [], [], [], []
+        self.ban = None
+
+    def apply_net(self, blob, ahead):
+        """Take over the host's state, then replay the last moments: `ahead` lists this computer's inputs the host has
+        not used yet, one per tick. So our own car obeys at once and everybody is drawn at the same point in time."""
+        rnd, ph, it, alive, tl, pt, spots, n = NET_HEAD.unpack_from(blob)
+        p = NET_HEAD.size
+        if n != len(self.cars) or it >= n or ph >= len(PHASES):
+            raise ValueError('not our match')
+        new = rnd != self.round
+        rows = [NET_CAR.unpack_from(blob, p + k * NET_CAR.size) for k in range(n)]
+        p += n * NET_CAR.size
+        nr, nt, no = blob[p:p + 3]
+        p += 3
+        lists = []
+        for st, m in ((NET_ROCKET, nr), (NET_TWIST, nt), (NET_OIL, no)):
+            lists.append([st.unpack_from(blob, p + k * st.size) for k in range(m)])
+            p += m * st.size
+        if new:
+            self.round, self.ban = rnd, None if self.round > 0 else self.ban
+            self.parts, self.bolts, self.fxs, self.shake, self.flash = [], [], [], 0.0, 0.0
+            self.skid.fill((0, 0, 0, 0))
+        self.phase, self.it, self.time_left, self.phase_t = PHASES[ph], self.cars[it], tl / 100, pt / 1000
+        self.spots = [[x, y, 0.0 if spots >> k & 1 else 9.0] for k, (x, y, *_) in enumerate(ITEM_SPOTS)]
+        was = [(c.x + c.ox, c.y + c.oy, c.a + c.oa) for c in self.cars]
+        for c, r in zip(self.cars, rows):
+            c.alive = bool(alive >> c.i & 1)
+            c.x, c.y, c.a, c.vx, c.vy = un16(r[0]), un16(r[1]), r[2] * 2 * math.pi / 65536, r[3] / 20, r[4] / 20
+            f = r[7]
+            c.rem = Inp(max(-1, r[5] / 127), max(-1, r[6] / 127), f & 1, f >> 1 & 1)
+            c.jet, c.bst, c.spin_dir = bool(f & 4), bool(f & 8), 1 if f & 16 else -1
+            c.boost = r[8] / 255
+            c.item = ITEMS[r[9]] if r[9] < len(ITEMS) else None
+            for a, v in zip(NET_TIMERS, r[10:]):
+                setattr(c, a, v / 1000)
+            c.airmax = max(c.airmax, .01)
+        car = lambda i: self.cars[i] if i < n else None
+        k = len(ahead) * DT
+        self.rockets = [[un16(x) + math.cos(a * 2 * math.pi / 65536) * 470 * k, un16(y) + math.sin(a * 2 * math.pi / 65536) * 470 * k,
+                         a * 2 * math.pi / 65536, car(o) or self.cars[0], car(t), l / 1000] for x, y, a, o, t, l in lists[0]]
+        self.twisters = [[un16(x), un16(y), a * 2 * math.pi / 65536, l / 1000, car(o) or self.cars[0]] for x, y, a, l, o in lists[1]]
+        self.oils = [[un16(x), un16(y), l / 1000, 0, 0.0] for x, y, l in lists[2]]
+        al = self.alive()
+        self.quiet = self.replay = True
+        try:
+            for inp in ahead:
+                self.drive(al, DT, lambda c: inp if c.i == self.me else c.rem)
+                if self.phase == 'play':
+                    self.magnets(al, DT)
+                self.collide(al)
+        finally:
+            self.quiet = self.replay = False
+        for c, (x, y, a) in zip(self.cars, was):         # slide over to the right place instead of jumping
+            c.ox, c.oy, c.oa = x - c.x, y - c.y, math.remainder(a - c.a, 2 * math.pi)
+            if new or c.ox * c.ox + c.oy * c.oy > 90 ** 2:
+                c.ox = c.oy = c.oa = 0.0
+                c.rw = None
+
+    def predict(self, dt, inp, frozen=False):
+        """One tick of a friend's game: like update(), but tags, items and the clock belong to the host."""
+        self.flash -= dt
+        if self.ban:
+            self.ban[3] -= dt
+            if self.ban[3] <= 0:
+                self.ban = None
+        al = self.alive()
+        if not frozen:                                   # frozen: the line is dead, so do not guess any further
+            if self.phase == 'play':
+                self.time_left = max(0.0, self.time_left - dt)
+            for c in al:
+                self.quiet = c.i != self.me
+                self.drive([c], dt, lambda q: inp if q.i == self.me else q.rem)
+            self.quiet = False
+            if self.phase == 'play':
+                self.step_items(dt)
+                self.magnets(al, dt)
+            self.quiet = True
+            self.collide(al)
+            self.quiet = False
+        k = math.exp(-14 * dt)
+        for c in self.cars:
+            c.ox, c.oy, c.oa = c.ox * k, c.oy * k, c.oa * k
+        self.fade(al, dt)
+
+    def show(self, ev):
+        """Play one effect the host told us about. Checked first: it came over the internet."""
+        own, kind, *a = ev
+        if own == self.me and self.me is not None and own >= 0:
+            return
+        num = lambda v, lo=-2000, hi=4000: max(lo, min(hi, float(v))) if float(v) == float(v) else 0.0
+        col = lambda v: tuple(max(0, min(255, int(q))) for q in v[:3]) if len(v) >= 3 else WHITE
+        if kind == 's':
+            self.snd.play(str(a[0]))
+        elif kind == 'n':
+            life = num(a[3], .1, 5)
+            self.ban = [str(a[0])[:40], str(a[1])[:110], col(a[2]), life, life]
+        elif kind == 'z':
+            if self.me is not None and self.me >= 0:
+                self.rumble(self.cars[self.me], num(a[0], 0, 1), num(a[1], 0, 1), int(num(a[2], 0, 1500)))
+        elif kind == 'w':
+            self.flash = num(a[0], 0, .4)
+        elif kind == 'k':
+            self.shake = min(9.0, max(self.shake, num(a[0], 0, 9)))
+        elif kind == 'l':
+            s, d = self.cars[int(a[0])], self.cars[int(a[1])]
+            life = num(a[2], .2, 2)
+            self.bolts.append([s, d, life, life])
+        elif kind == 'b':
+            cols = [col(q) for q in a[3][:12]] or [WHITE]
+            self.burst(num(a[0]), num(a[1]), int(num(a[2], 0, 40)), cols, num(a[4], 0, 600), num(a[5], 0, 600), num(a[6], 1, 14),
+                       num(a[7], -20, 20), num(a[8], .1, 2), int(num(a[9], 0, 255)), num(a[10]), num(a[11], 0, 4))
+        elif kind == 'f':
+            what, x, y, dur, c, x_, car, top, delay = a
+            dur = num(dur, .05, 4)
+            if what == 'pop':
+                x_ = str(x_)
+                if x_ not in ITEM:
+                    return
+            elif what in ('ring', 'trail'):
+                x_ = tuple(num(q) for q in x_)
+                if len(x_) != (3 if what == 'ring' else 2):
+                    return
+                if what == 'ring':
+                    x_ = (x_[0], x_[1], int(x_[2]))
+            elif what == 'spikes':
+                x_ = [(num(q[0]), num(q[1])) for q in x_[:40]]
+            elif what in ('star', 'ball', 'beam', 'tint'):
+                x_ = num(x_, 0, 255)
+            else:
+                return
+            car = self.cars[int(car)] if car is not None else None
+            if what == 'pop' and car is None:
+                return
+            if len(self.fxs) < 300:
+                self.fxs.append(Fx(what, num(x), num(y), dur, col(c), x_, car, bool(top), num(delay, 0, 2)))
 
 
 # ------------------------------------------------------------------ drawing: pixel art + sprite stacking
@@ -1728,14 +2087,14 @@ class CarArt:
         return round(-a / (2 * math.pi) * NANG) % NANG
 
 
-def tree_art(r_world, seed):
+def tree_art(r_world, seed, cols=((24, 62, 32), (44, 104, 46), (104, 170, 78))):
     rnd = random.Random(seed)
     R = max(5, int(r_world / PX) + 1)
     n = R + 5
     size = 2 * R + 3
     c0 = size // 2
     layers = [layer(size, size, [((92, 62, 38), c0 - 1, c0 - 1, c0, c0)]) for _ in range(3)]
-    dark, mid, light = (24, 62, 32), (44, 104, 46), (104, 170, 78)
+    dark, mid, light = cols
     for i in range(n):
         t = i / (n - 1)
         rr = max(1.0, R * math.sin(math.pi * (.15 + .85 * t)) ** .6)
@@ -1911,8 +2270,146 @@ def container_art(hx, hy, tall, seed):
     return stack(L, 0)
 
 
+def palm_art(r_world, seed):
+    """A leaning trunk under a star of drooping leaves."""
+    rnd = random.Random(seed)
+    size, c, n = 35, 17, rnd.randrange(15, 21)
+    lean, turn = rnd.uniform(-.28, .28), rnd.uniform(0, 1)
+    L = []
+    for z in range(n):
+        s = pygame.Surface((size, size), pygame.SRCALPHA)
+        x = c + round(lean * z)
+        s.fill((150, 108, 66) if z % 3 else (112, 78, 48), (x - 1, c - 1, 3, 2))
+        L.append(s)
+    top = c + round(lean * n)
+    for z in range(6):                                 # leaves: tips low, middle high
+        s = pygame.Surface((size, size), pygame.SRCALPHA)
+        for k in range(7):
+            a = turn + k * 2 * math.pi / 7
+            r0, r1 = (8 - z * 1.5, 13 - z * 1.7)
+            p0 = (top + math.cos(a) * max(0, r0), c + math.sin(a) * max(0, r0))
+            p1 = (top + math.cos(a) * r1, c + math.sin(a) * r1)
+            pygame.draw.line(s, mix((30, 104, 62), (116, 196, 84), z / 5), p0, p1, 3 if z < 4 else 2)
+        if z == 1:
+            for k in range(3):
+                s.fill((120, 74, 40), (top - 2 + k * 2, c - 1 + k % 2, 2, 2))
+        L.append(s)
+    return stack(L, 0)
+
+
+def pumpkin_art(r_world, seed):
+    rnd = random.Random(seed)
+    R = max(5, int(r_world / PX))
+    size, c = 2 * R + 3, R + 1
+    n = max(6, int(R * 1.3))
+    base = rnd.choice([(236, 128, 36), (224, 108, 30), (244, 150, 52)])
+    L = []
+    for z in range(n):
+        u = (z + .5) / n
+        rr = R * math.sin(math.pi * (.16 + .74 * u)) ** .5
+        s = disc(size, rr, shade(base, .66 + .44 * u), shade(base, .8 + .5 * u))
+        for k in range(8):                             # ribs
+            a = k * math.pi / 4 + .2
+            pygame.draw.line(s, shade(base, .52 + .3 * u), (c + math.cos(a) * rr * .45, c + math.sin(a) * rr * .45),
+                             (c + math.cos(a) * (rr - 1), c + math.sin(a) * (rr - 1)))
+        L.append(s)
+    for z in range(3):
+        L.append(layer(size, size, [((86, 128, 54) if z < 2 else (120, 160, 70), c - 1, c - 1, c, c)]))
+    return stack(L, 0)
+
+
+def lolly_art(r_world, seed):
+    """A striped ball on a stick."""
+    rnd = random.Random(seed)
+    R = max(6, int(r_world / PX))
+    size, c = 2 * R + 3, R + 1
+    a, b = rnd.choice([((240, 70, 110), WHITE), ((80, 190, 235), WHITE), ((255, 190, 60), (255, 110, 90)), ((150, 220, 110), WHITE),
+                       ((190, 120, 240), (255, 220, 250))])
+    L = [layer(size, size, [((250, 246, 240) if z % 3 else (226, 200, 210), c - 1, c - 1, c, c)]) for z in range(9)]
+    n = 2 * R - 2
+    turn = rnd.uniform(0, 6)
+    for z in range(n):
+        u = (z + .5) / n
+        rr = R * math.sqrt(max(.05, 1 - (2 * u - 1) ** 2))
+        s = disc(size, rr, shade(a, .72 + .36 * u))
+        for k in range(4):                             # stripes that twist on the way up
+            q = turn + k * math.pi / 2 + z * .16
+            pygame.draw.polygon(s, shade(b, .78 + .24 * u), [(c, c), (c + math.cos(q) * rr, c + math.sin(q) * rr),
+                                                             (c + math.cos(q + .7) * rr, c + math.sin(q + .7) * rr)])
+        L.append(s)
+    L[-2].fill(WHITE, (c - 2, c - 2, 2, 1))
+    return stack(L, 0)
+
+
+def gumdrop_art(r_world, seed):
+    rnd = random.Random(seed)
+    R = max(5, int(r_world / PX))
+    size, n = 2 * R + 3, int(R * 1.5)
+    col = rnd.choice([(255, 96, 120), (110, 214, 120), (255, 176, 66), (120, 170, 255), (206, 120, 240)])
+    L = []
+    for z in range(n):
+        u = z / (n - 1)
+        s = disc(size, R * (1 - .62 * u * u), shade(col, .7 + .4 * u), shade(col, .85 + .4 * u))
+        for _ in range(R * 2):                         # sugar
+            p = rnd.randrange(size), rnd.randrange(size)
+            if s.get_at(p)[3]:
+                s.set_at(p, mix(col, WHITE, .75))
+        L.append(s)
+    return stack(L, 0)
+
+
+def mushroom_art(r_world, seed):
+    rnd = random.Random(seed)
+    R = max(6, int(r_world / PX) + 1)
+    size, c = 2 * R + 3, R + 1
+    cap = rnd.choice([(196, 62, 58), (164, 92, 176), (206, 132, 62)])
+    L = [disc(size, max(2, R * .3), shade((228, 216, 190), .74 + z * .03)) for z in range(9)]
+    n = max(5, int(R * .62))
+    dots = [(rnd.uniform(0, 6.3), rnd.uniform(.25, .8)) for _ in range(7)]
+    for z in range(n):
+        u = z / (n - 1)
+        rr = R * math.sqrt(max(.04, 1 - u * u * .96))
+        s = disc(size, rr, shade(cap, .66 + .5 * u), shade(cap, .8 + .5 * u))
+        for a, q in dots:
+            if z == round(math.sqrt(1 - q * q) * (n - 1)):
+                s.fill((246, 238, 220), (int(c + math.cos(a) * R * q) - 1, int(c + math.sin(a) * R * q) - 1, 2, 2))
+        L.append(s)
+    return stack(L, 0)
+
+
+def block_art(hx, hy, tall, seed):
+    """Toy bricks, studs on top."""
+    rnd = random.Random(seed)
+    w, h = int(2 * hx / PX) + 3, int(2 * hy / PX) + 3
+    cols = [(226, 62, 54), (250, 204, 60), (60, 176, 92), (244, 132, 44), (240, 240, 244), (178, 92, 206)]
+    rnd.shuffle(cols)
+    L = []
+    for z in range(tall):
+        col = cols[z // 8]
+        L.append(layer(w, h, [(shade(col, .58 if z % 8 == 0 else .82), 0, 0, w - 1, h - 1)]))
+    L.append(layer(w, h, [(shade(col, 1.12), 0, 0, w - 1, h - 1), (col, 1, 1, w - 2, h - 2)]))
+    for z in range(2):
+        s = pygame.Surface((w, h), pygame.SRCALPHA)
+        for x in range(3, w - 3, 6):
+            for y in range(3, h - 3, 6):
+                s.fill(shade(col, .8 if z == 0 else 1.2), (x, y, 3, 3))
+        L.append(s)
+    return stack(L, 0)
+
+
+AUTUMN = [((110, 44, 24), (196, 84, 34), (246, 160, 62)), ((112, 74, 22), (204, 148, 40), (250, 214, 96)),
+          ((92, 30, 28), (168, 52, 40), (226, 108, 66))]
+
+
 def deco_art(d, seed):
     x, y, hx, hy, r, kind, tall = d
+    if kind == 'autumn':
+        return tree_art(tall, seed, AUTUMN[seed % 3])
+    art = {'palm': palm_art, 'pumpkin': pumpkin_art, 'lolly': lolly_art, 'gumdrop': gumdrop_art, 'mushroom': mushroom_art}.get(kind)
+    if art:
+        return art(tall, seed)
+    if kind == 'block':
+        return block_art(hx, hy, tall, seed)
     if kind == 'tree':
         return tree_art(tall, seed)
     if kind == 'pine':
@@ -1921,7 +2418,8 @@ def deco_art(d, seed):
         return cactus_art(tall, seed)
     if kind == 'rock':
         hot = MAP['pattern'] == 'lava'
-        return rock_art(tall, seed, (92, 74, 76) if hot else (176, 138, 98), (255, 120, 40) if hot else None)
+        col = (92, 74, 76) if hot else (128, 130, 146) if MAP['pattern'] == 'crater' else (176, 138, 98)
+        return rock_art(tall, seed, col, (255, 120, 40) if hot else None)
     if kind == 'snag':
         return snag_art(tall, seed)
     return (building_art if kind == 'building' else container_art)(hx, hy, tall, seed)
@@ -2036,6 +2534,20 @@ def build_bg():
     k = 1 if pat in ('dune', 'drift') else 1 - R
     gv = R * 3.3 + stripe * .7 * k + (th - .5) * .9 + (noise - .5) * (.2 if pat in ('tiles', 'drift') else .5)
     ground = gpal[np.clip(np.floor(gv + .2).astype(int), 0, 4)]
+    if pat == 'carpet':                                               # a rug of soft squares
+        ground *= np.where((X // 16 + Y // 16) % 2 == 0, 1.12, .96)[..., None]
+        ground[(X % 16 == 8) & (Y % 16 == 8)] = (232, 226, 180)
+        ground[(np.abs(X % 32 - 16) + np.abs(Y % 32 - 16) == 7)] *= 1.18
+    if pat == 'crater':
+        cr = random.Random(21)
+        for _ in range(90):
+            cx, cy, r = cr.randrange(LW), cr.randrange(LH), cr.choice((3, 4, 5, 7, 10, 14))
+            if DF[min(FH - 1, cy * PX // FC), min(FW - 1, cx * PX // FC)] < HW + r * PX:
+                continue
+            q = np.hypot(X - cx, (Y - cy) * 1.35)
+            ground[q < r] *= .8
+            ground[(q < r) & (Y - cy > r * .25)] *= 1.16
+            ground[(q >= r) & (q < r + 1.3)] = np.array(gpal[0]) * np.where(Y < cy, .86, 1.12)[(q >= r) & (q < r + 1.3)][:, None]
     if pat == 'tiles':                                                # paving slabs, a few of them odd
         odd = np.random.default_rng(5).random((LH // 8 + 1, LW // 8 + 1))[Y // 8, X // 8]
         ground = ground * np.where(odd > .85, 1.14, np.where(odd < .1, .88, 1))[..., None]
@@ -2047,6 +2559,19 @@ def build_bg():
         for lim, c in ((.55, (120, 44, 34)), (.72, (206, 66, 30)), (.9, (250, 132, 40)), (1.3, (255, 206, 84))):
             ground[hot & (heat > lim)] = c
         lava = hot & (heat > .72)
+    elif pat == 'sea':                                                # water away from the road, little islands under the props
+        far = D - HW - 40 + 9 * np.sin(X / 15 + np.sin(Y / 21) * 1.6) + 7 * np.sin(Y / 12 + np.sin(X / 18))
+        for x, y, hx, hy, r, _, tall in DECO:
+            far = np.minimum(far, (np.hypot(X * PX - x, (Y * PX - y) * 1.2) - tall - 16) * 1.3)
+        far += (th - .5) * 5
+        shallow, mid, deep, foam = m['water']
+        lava = far > 0
+        ground[lava] = shallow
+        ground[far > 20] = mid
+        ground[far > 48] = deep
+        wave = np.sin((Y + 3 * np.sin(X / 9)) / 2.6) > .93
+        ground[(far > 26) & wave & (noise > .45)] = mix(mid, foam, .45)
+        ground[(far > -1) & (far < 5)] = foam
     else:
         lava = np.zeros((LH, LW), bool)
     apal = np.array(m['road'], float)
@@ -2098,7 +2623,7 @@ def build_bg():
             pygame.draw.polygon(shadows, (0, 0, 0, 80), [((x - hx) / PX, (y + hy) / PX + 2), ((x + hx) / PX + 2, (y + hy) / PX + 2),
                                                          ((x + hx) / PX + 2 + k, (y + hy) / PX + 2 - k // 2), ((x + hx) / PX + 2 + k, (y - hy) / PX)])
         else:
-            R_ = tall / PX * (.6 if kind in ('cactus', 'snag') else 1)
+            R_ = tall / PX * (.6 if kind in ('cactus', 'snag', 'palm', 'lolly') else 1)
             pygame.draw.ellipse(shadows, (0, 0, 0, 70), (x / PX - R_ * .7 + 3, y / PX - R_ * .45 + 2, R_ * 2, R_ * 1.1))
         deco.append((art, ax, ay, x / PX, y / PX, y + hy))
     bg.blit(shadows, (0, 0))
@@ -2122,10 +2647,16 @@ def map_thumb(i, w=160, h=100):
             pygame.draw.circle(s, (206, 66, 30), p, 5)
             pygame.draw.circle(s, (255, 160, 60), p, 3)
     col = dict(tree=(40, 104, 48), cactus=(62, 128, 70), pine=(40, 96, 84), building=(104, 92, 140), rock=(58, 44, 48),
-               container=(196, 84, 62))[m['deco']]
+               container=(196, 84, 62), palm=(60, 150, 76), autumn=(214, 110, 40), lolly=(240, 80, 120), block=(226, 62, 54),
+               mushroom=(190, 70, 64))[m['deco']]
+    if m['pattern'] == 'sea':
+        for r, c in ((9, m['water'][0]), (7, m['water'][1])):
+            wr = random.Random(i)
+            for _ in range(60):
+                pygame.draw.circle(s, c, (wr.randrange(w), wr.randrange(h)), r)
     for _ in range(60):
         x, y = rnd.randrange(w), rnd.randrange(h)
-        if m['deco'] in ('building', 'container'):
+        if m['deco'] in ('building', 'container', 'block'):
             s.fill(shade(col, .6), (x, y, 9, 7))
             s.fill(col if rnd.random() < .6 else shade(col, 1.3), (x, y - 2, 9, 6))
         else:
@@ -2256,6 +2787,57 @@ B = pygame
 RES_TIME = 5.0       # how long the bars take to climb
 
 
+SETTINGS = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'CC Games', 'drift_tag.json')
+MENUS = ('title', 'online', 'joining', 'loading', 'paused', 'over', 'pick')
+PICK_TIME = 45       # online: seconds a friend gets to pick before the game picks what is under the cursor
+
+
+def load_name():
+    if HEADLESS:
+        return 'Player'
+    try:
+        with open(SETTINGS, encoding='utf-8') as f:
+            return net.clean_name(json.load(f)['name'])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 'Player'
+
+
+def save_name(name):
+    if HEADLESS:
+        return
+    try:
+        os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+        with open(SETTINGS, 'w', encoding='utf-8') as f:
+            json.dump({'name': name}, f)
+    except OSError:
+        pass
+
+
+def clipboard(put=None):
+    """Read or set the clipboard text through the SDL library pygame already has open."""
+    try:
+        if os.name == 'nt':                          # the very copy pygame uses: loading it by name can open a second one
+            find = ctypes.WinDLL('kernel32').GetModuleHandleW
+            find.argtypes, find.restype = [ctypes.c_wchar_p], ctypes.c_void_p
+            at = find('SDL2.dll')
+            if not at:
+                raise OSError('SDL2 is not loaded')
+            sdl = ctypes.CDLL('SDL2.dll', handle=at)
+        else:
+            sdl = ctypes.CDLL('libSDL2-2.0.so.0')
+        if put is not None:
+            sdl.SDL_SetClipboardText.argtypes = [ctypes.c_char_p]
+            return sdl.SDL_SetClipboardText(put.encode()) == 0
+        sdl.SDL_GetClipboardText.restype = ctypes.c_void_p
+        sdl.SDL_free.argtypes = [ctypes.c_void_p]
+        p = sdl.SDL_GetClipboardText()
+        s = ctypes.string_at(p).decode('utf-8', 'replace') if p else ''
+        sdl.SDL_free(p)
+        return s
+    except (OSError, AttributeError):
+        return False if put is not None else ''
+
+
 class App:
     def __init__(self):
         pygame.init()
@@ -2278,10 +2860,329 @@ class App:
         self.res_t, self.pick = 0.0, None
         self.stick = {}
         self.running = True
+        self.net = self.finder = self.door = None    # net: None (offline), net.Host or net.Client
+        self.me = 0                                  # my player id online; the host is always 0
+        self.names, self.pings = {}, {}
+        self.name, self.code, self.msg, self.toasts = load_name(), '', '', []
+        self.seek = None                             # (four-character code, when to give up)
+        self.match, self.ntick, self.last_status, self.t_status = 0, 0, '', -9.0
+        self.hist, self.use_q, self.t_snap, self.by_pad = {}, False, 0.0, False
+        self.bind = '127.0.0.1' if HEADLESS else ''
 
     def rumble_car(self, c, lo, hi, ms):
         if c.ctrl[0] == 'pad':
             self.pads.rumble(c.ctrl[1], lo, hi, ms)
+        elif self.net and c.ctrl == ('net', self.me) and self.by_pad:
+            for iid in self.pads.order:
+                self.pads.rumble(iid, lo, hi, ms)
+
+    # ---- online
+    @property
+    def host(self):
+        return isinstance(self.net, net.Host)
+
+    @property
+    def guest(self):
+        return isinstance(self.net, net.Client)
+
+    def toast(self, s):
+        self.toasts = self.toasts[-3:] + [[s, 5.0]]
+
+    def to_online(self):
+        self.leave_net()
+        if not self.g.demo:
+            self.g.start_demo()
+        self.state, self.sel, self.seek = 'online', 1, None
+        self.finder = self.finder or net.Finder(['127.0.0.1'] if HEADLESS else None,
+                                                [('127.0.0.1', net.PORT + k) for k in range(net.PORTS)] if HEADLESS else None)
+
+    def leave_net(self):
+        if self.net:
+            self.net.close()
+        if self.door:
+            self.door.close()
+        if self.finder:
+            self.finder.close()
+        self.net = self.door = self.finder = None
+        self.names, self.pings, self.me = {}, {}, 0
+        self.g.tell = None
+        self.slots = [s for s in self.slots if s[0] != 'net']
+
+    def host_game(self, link=None):
+        self.name = net.clean_name(self.name)
+        save_name(self.name)
+        try:
+            link = link or net.Link(net.PORT, self.bind)
+        except OSError:
+            self.msg = 'Could not open the network. Is another game being hosted here?'
+            return
+        self.leave_net()
+        gid = os.urandom(6).hex()
+        self.net = net.Host(link, VERSION, self.name, info=lambda: dict(n=self.humans(), busy=self.state != 'lobby', id=gid))
+        self.net.vpn = None if HEADLESS else net.vpn_ip()
+        if not HEADLESS:
+            self.door = net.Door(link.port)
+        self.g.tell = self.tell_friends
+        self.slots, self.me, self.names = [('net', 0)], 0, {0: self.name}
+        self.msg, self.last_status = '', ''
+        self.state = 'lobby'
+
+    def join_code(self):
+        if not self.code.strip():
+            self.msg = 'Type or paste the code your friend gave you first'
+            return
+        short = net.read_short(self.code)
+        if short:
+            self.seek, self.msg = (short, None), f'Looking for {short}...'
+            return
+        try:
+            self.join_game(*net.read_code(self.code))
+        except ValueError:
+            self.msg = 'That does not look like a join code. It has four letters or numbers.'
+
+    def join_game(self, addrs, secret, link=None):
+        self.name = net.clean_name(self.name)
+        save_name(self.name)
+        try:
+            link = link or net.Link(None, self.bind)
+        except OSError:
+            self.msg = 'Could not open the network'
+            return
+        self.leave_net()
+        self.net = net.Client(link, VERSION, self.name, addrs, secret)
+        self.match, self.ntick, self.hist, self.msg = -1, 0, {}, ''
+        self.state = 'joining'
+
+    def join_text(self):
+        d = self.door
+        ip = d.ip if d else None
+        return net.make_code(ip, self.net.link.port, self.net.secret, self.net.vpn)
+
+    def tell_friends(self, ev, only):
+        if only is None:
+            self.net.event(ev)
+        elif only.ctrl[0] == 'net' and only.ctrl[1] != self.me:
+            self.net.event(ev, only.ctrl[1])
+
+    def my_seat(self):
+        return next((c.i for c in self.g.cars if c.ctrl == ('net', self.me)), -1)
+
+    def status(self):
+        """Host: everything a friend needs to know except the driving. Points only once the match is over."""
+        g = self.g
+        st = 'game' if self.state == 'paused' else self.state
+        o = dict(st=st, map=MAPI, skill=self.skill, m=self.match,
+                 slots=[[k, v if k == 'net' else 0] for k, v in self.slots],
+                 names=[[p, n, self.pings.get(p, 0)] for p, n in self.names.items()])
+        if st in ('game', 'over', 'pick'):
+            o['duel'] = g.duel
+            o['cars'] = [[c.name, c.ctrl[0], c.ctrl[1] if c.ctrl[0] == 'net' else 0, c.k, c.wins] for c in g.cars]
+        if st in ('over', 'pick'):
+            o['pts'] = [round(c.pts, 2) for c in g.cars]
+            o['win'] = (g.winner or g.cars[0]).i
+        if st == 'pick':
+            o['pick'] = [self.pick['stage'], self.pick['sel'], self.pick['map'], self.pick['who'].i]
+        return o
+
+    def net_poll(self, now):
+        """Once per frame: read and answer the network."""
+        if self.finder and self.state == 'online':
+            self.finder.poll(now)
+            if self.seek:
+                code, end = self.seek
+                at = self.finder.by_code(code)
+                if at:
+                    self.seek = None
+                    self.join_game(at, None)
+                elif end is None:
+                    self.seek = code, now + 6
+                elif now > end:
+                    self.seek, self.msg = None, f'Nobody here is hosting {code}. Are you both on the same Radmin VPN network or Wi-Fi?'
+        if self.host:
+            self.poll_host(now)
+        elif self.guest:
+            self.poll_guest(now)
+
+    def poll_host(self, now):
+        n, g = self.net, self.g
+        n.poll(now)
+        news, n.news = n.news, []
+        for kind, pid, name, *why in news:
+            if kind == 'join':
+                self.names[pid] = name
+                self.join(('net', pid))
+                self.toast(f'{name} joined' + ('' if self.state == 'lobby' else ' and plays from the next game'))
+            else:
+                self.names.pop(pid, None)
+                self.pings.pop(pid, None)
+                self.leave(('net', pid))
+                self.toast(f'{name} left' if why[0] == 'left' else f'{name}: {why[0]}')
+                for c in g.cars:
+                    if c.ctrl == ('net', pid):                # the CPU drives on for them
+                        c.take_wheel(self.skill)
+                        c.gone = True
+        for f in n.friends.values():
+            self.pings[f.pid] = f.ping
+        cmds, n.cmds = n.cmds, []
+        for pid, cmd in cmds:
+            try:
+                self.on_cmd(pid, cmd)
+            except (TypeError, ValueError, IndexError, KeyError):
+                pass
+        st = self.status()
+        key = json.dumps({k: v for k, v in st.items() if k != 'names'}) + str(sorted(self.names.items()))
+        if key != self.last_status or now - self.t_status > .25:
+            self.last_status, self.t_status = key, now
+            n.send_status(st)
+
+    def on_cmd(self, pid, cmd):
+        """A friend pressed something in a menu. Only the winner may choose."""
+        what, *a = cmd
+        if what == 'next' and self.state == 'over' and self.g.winner and self.g.winner.ctrl == ('net', pid):
+            self.to_pick()
+        elif what in ('cur', 'pick') and self.state == 'pick' and self.pick['who'].ctrl == ('net', pid):
+            stage, sel = a
+            if stage == self.pick['stage'] and type(sel) is int and 0 <= sel < len(MAPS if stage == 'map' else ITEMS):
+                self.pick['sel'] = sel
+                if what == 'pick':
+                    self.pick_ok()
+
+    def poll_guest(self, now):
+        n = self.net
+        n.poll(now)
+        if n.state == 'lost':
+            why = n.why
+            self.to_online()
+            self.msg = why
+            return
+        if n.state != 'in':
+            return
+        self.me = n.pid
+        if n.new_status:
+            n.new_status = False
+            try:
+                self.take_status(n.status)
+            except (TypeError, ValueError, IndexError, KeyError):
+                pass
+        if n.snap:
+            match, ack, blob = n.snap
+            if match == self.match & 255 and self.state in ('game', 'paused', 'loading'):
+                n.snap = None
+                ahead = [self.hist[k] for k in range(max(ack + 1, self.ntick - 40), self.ntick + 1) if k in self.hist] if ack else []
+                try:
+                    self.g.apply_net(blob, ahead)
+                    self.t_snap = now
+                    if self.state == 'loading':
+                        self.state = 'game'
+                except (ValueError, IndexError, struct.error):
+                    pass
+        evs, n.evs = n.evs, []
+        for match, ev in evs:
+            if match == self.match & 255 and self.g.remote:
+                try:
+                    self.g.show(ev)
+                except (TypeError, ValueError, IndexError, KeyError):
+                    pass
+
+    def take_status(self, s):
+        g, st = self.g, s['st']
+        self.names = {int(p): net.clean_name(n) for p, n, _ in s['names'][:10]}
+        self.pings = {int(p): int(q) for p, _, q in s['names'][:10]}
+        self.slots = [('net', int(v)) if k == 'net' else ('cpu', None) for k, v in s['slots'][:MAX_CARS]]
+        if s['skill'] in SKILLS:
+            self.skill = s['skill']
+        m = int(s['map'])
+        if not 0 <= m < len(MAPS):
+            return
+        if st == 'lobby':
+            if self.state != 'lobby' or m != MAPI:
+                if m != MAPI:
+                    self.set_map(m)
+                g.start_demo()
+                self.state, self.pick, self.match = 'lobby', None, -1
+            return
+        rows = [(net.clean_name(nm), ('net', int(v)) if k == 'net' else ('cpu', self.skill), max(.5, min(1.0, float(sp))), int(w))
+                for nm, k, v, sp, w in s['cars'][:MAX_CARS]]
+        if len(rows) < 2:
+            return
+        if s['m'] != self.match:
+            self.set_map(m)
+            g.start_remote(rows, bool(s['duel']))
+            g.me = next((i for i, r in enumerate(rows) if r[1] == ('net', self.me)), -1)
+            self.match, self.state, self.pick, self.sel = int(s['m']), 'loading', None, 0
+        for c, (nm, ctrl, sp, w) in zip(g.cars, rows):
+            c.ctrl, c.k, c.wins = ctrl, sp, w
+        if st in ('over', 'pick'):
+            for c, p in zip(g.cars, s['pts']):
+                c.pts = max(0.0, min(1e6, float(p)))
+            g.winner = g.cars[int(s['win'])]
+            g.phase = 'over'
+            if st == 'over' and self.state != 'over':
+                self.res_t = RES_TIME if self.state in ('pick', 'loading') else 0.0
+                self.state, self.sel, self.pick = 'over', 0, None
+            if st == 'pick':
+                stage, sel, pm, who = s['pick']
+                new = self.pick is None or self.pick['stage'] != stage
+                if stage not in ('map', 'item') or not 0 <= int(sel) < len(MAPS if stage == 'map' else ITEMS) or not 0 <= int(pm) < len(MAPS):
+                    return
+                if new:
+                    self.pick = {'stage': stage, 'sel': int(sel), 't': 0.0, 'hop': 0.0}
+                self.pick.update(map=int(pm), who=g.cars[int(who)])
+                if not self.can_pick():                       # my own cursor is quicker here than by way of the host
+                    self.pick['sel'] = int(sel)
+                self.state = 'pick'
+
+    def my_input(self):
+        """The one player at this computer: WASD, arrow keys or any controller. Rounded the way it travels."""
+        if self.state != 'game':
+            return Inp()
+        k = pygame.key.get_pressed()
+        on = lambda n: any(k[x] for x in SOLO[n])
+        t, s = (1 if on('u') else 0) - (1 if on('d') else 0), (1 if on('r') else 0) - (1 if on('l') else 0)
+        hb, b = 1 if on('hb') else 0, 1 if on('b') else 0
+        if t or s or hb or b:
+            self.by_pad = False
+        for iid in self.pads.order:
+            p = self.pads.state(iid)
+            if p.t or p.s or p.hb or p.b:
+                self.by_pad = True
+                t, s, hb, b = t or p.t, s or p.s, hb or p.hb, b or p.b
+        return Inp(round(max(-1, min(1, t)) * 127) / 127, round(max(-1, min(1, s)) * 127) / 127, hb, b)
+
+    def tick_guest(self, dt):
+        """A friend's computer: steer our own car right away, guess the others, let the host correct us."""
+        g = self.g
+        if self.state not in ('game', 'paused'):
+            if self.state == 'over':
+                g.predict(dt, Inp(), True)
+            elif g.demo:
+                g.update(dt, self.inputs)
+            return
+        frozen = self.net.now - self.t_snap > .5
+        inp = self.my_input()
+        if not frozen:
+            self.ntick += 1
+            self.hist[self.ntick] = inp
+            self.hist.pop(self.ntick - 80, None)
+            self.net.input(self.ntick, (round(inp.t * 127), round(inp.s * 127),
+                                        (1 if inp.hb else 0) | (2 if inp.b else 0) | (4 if self.use_q else 0)))
+            self.use_q = False
+        g.predict(dt, inp, frozen)
+
+    def can_pick(self):
+        """Is the winner sitting at this computer?"""
+        c = self.pick['who']
+        return c.ctrl == ('net', self.me) if self.net else not c.ai
+
+    def seat_of(self, c):
+        """Where a car of the last match sits in the lobby now (friends may have joined or left), or None."""
+        if c.gone:
+            return None
+        if c.ctrl[0] != 'cpu':
+            return self.slots.index(c.ctrl) if c.ctrl in self.slots else None
+        nth = sum(1 for q in self.g.cars[:c.i] if q.ctrl[0] == 'cpu' and not q.gone)
+        seats = [i for i, s in enumerate(self.slots) if s[0] == 'cpu']
+        return seats[nth] if nth < len(seats) else None
 
     def set_map(self, i):
         load_map(i)
@@ -2292,7 +3193,24 @@ class App:
     # ---- screens
     def options(self):
         if self.state == 'title':
-            return [('Play', self.to_lobby), ('Quit', self.quit)]
+            return [('Play on this computer', self.to_lobby), ('Play online', self.to_online), ('Quit', self.quit)]
+        if self.state == 'online':
+            return [(f'Your name:  {self.name}', lambda: None), ('Host a game', self.host_game),
+                    (f'Join code:  {self.code}', self.join_code), ('Join', self.join_code)] + [
+                (f"Join {d['name']}   ({d['n']} player{'s' if d['n'] != 1 else ''}{', playing now' if d['busy'] else ''})",
+                 lambda a=a: self.join_game([a], None)) for a, d in (self.finder.found() if self.finder else [])] + [
+                ('Back', self.to_title)]
+        if self.state in ('joining', 'loading'):
+            return [('Cancel', self.to_online)]
+        if self.state == 'paused' and self.guest:
+            return [('Resume', self.resume), ('Leave the game', self.to_online)]
+        if self.state == 'paused' and self.host:
+            return [('Resume', self.resume), ('Restart match', self.start), ('Back to lobby', self.to_lobby),
+                    ('Close the online game', self.to_online)]
+        if self.state == 'over' and self.guest:
+            w = self.g.winner
+            return ([('Next game', lambda: self.net.cmd(['next']))] if w and w.ctrl == ('net', self.me) else []) + [
+                ('Leave the game', self.to_online)]
         if self.state == 'paused':
             return [('Resume', self.resume), ('Restart match', self.start), ('Back to lobby', self.to_lobby),
                     ('Main menu', self.to_title)]
@@ -2303,8 +3221,17 @@ class App:
     def start(self):
         self.prune()
         if len(self.slots) >= 2:
-            self.g.start_match(self.slots, self.skill)
-            self.state, self.sel = 'game', 0
+            self.new_match()
+
+    def new_match(self, first_it=None, gift=None):
+        self.match += 1
+        if self.host:
+            self.net.fresh()
+            self.g.start_match(self.slots, self.skill, first_it, gift, {('net', p): n for p, n in self.names.items()},
+                               self.slots.index(('net', 0)))
+        else:
+            self.g.start_match(self.slots, self.skill, first_it, gift)
+        self.state, self.sel, self.pick, self.ntick = 'game', 0, None, 0
 
     def resume(self):
         self.state = 'game'
@@ -2320,31 +3247,35 @@ class App:
 
     def pick_move(self, dx, dy):
         p = self.pick
-        n, cols = (len(MAPS), 3) if p['stage'] == 'map' else (len(ITEMS), 7)
+        n, cols = (len(MAPS), 4) if p['stage'] == 'map' else (len(ITEMS), 7)
         row, col = divmod(p['sel'], cols)
         p['sel'] = min(n - 1, (row + dy) % math.ceil(n / cols) * cols + (col + dx) % cols)
         self.snd.play('tick')
+        if self.guest:
+            self.net.cmd(['cur', p['stage'], p['sel']])
 
     def pick_ok(self):
         p = self.pick
         self.snd.play('join')
+        if self.guest:
+            self.net.cmd(['pick', p['stage'], p['sel']])
+            return
         if p['stage'] == 'map':
             p.update(stage='item', map=p['sel'], sel=0, t=0.0, hop=.4)
             return
-        seats = len(self.slots)
         self.prune()
-        low_, win = self.lowest().i, p['who'].i
-        same = len(self.slots) == seats == len(self.g.cars)
+        low_, win, gift = self.seat_of(self.lowest()), self.seat_of(p['who']), ITEMS[p['sel']]
         self.set_map(p['map'])
         if len(self.slots) < 2:
             self.to_lobby()
             return
-        self.g.start_match(self.slots, self.skill, low_ if same else None, (win, ITEMS[p['sel']]) if same else None)
-        self.state, self.sel, self.pick = 'game', 0, None
+        self.new_match(low_, None if win is None else (win, gift))
 
     def pick_owner(self, kind, key=None):
         """May this device choose? Only the winner's, unless the winner's controller is gone."""
         c = self.pick['who']
+        if self.net:
+            return self.can_pick()
         if c.ai:
             return False
         if c.ctrl[0] == 'pad' and c.ctrl[1] not in self.pads.pads:
@@ -2358,6 +3289,8 @@ class App:
         self.state, self.pick = 'lobby', None
 
     def to_title(self):
+        self.leave_net()
+        self.msg = ''
         if not self.g.demo:
             self.g.start_demo()
         self.state, self.sel = 'title', 0
@@ -2414,6 +3347,8 @@ class App:
             return f'{key} keys', ''
         if kind == 'pad':
             return self.pads.label(key)
+        if kind == 'net':
+            return ('you' if key == self.me else 'host' if key == 0 else f'{self.pings.get(key, 0)} ms'), ''
         return f'CPU - {self.skill}', ''
 
     # ---- input
@@ -2427,17 +3362,22 @@ class App:
                        1 if on('hb') else 0, 1 if on('b') else 0)
         if kind == 'pad':
             return self.pads.state(key)
+        if kind == 'net' and self.host:
+            if key == self.me:
+                return self.my_input()
+            t, s, f = self.net.inp(key)
+            return Inp(max(-1, t / 127), max(-1, s / 127), f & 1, f >> 1 & 1)
         return Inp()
 
     def menu_act(self, act, from_pad=False):
         if self.state == 'lobby':
             if act == 'back':
-                self.to_title()
-            elif act == 'ok':
+                self.to_online() if self.net else self.to_title()
+            elif act == 'ok' and not self.guest:
                 self.start()
             return
         if self.state == 'pick':
-            if act == 'back':
+            if act == 'back' and not self.guest:
                 self.state = 'over'
             return
         if self.state == 'over' and self.res_t < RES_TIME:
@@ -2455,12 +3395,44 @@ class App:
         elif act == 'back':
             if self.state == 'paused':
                 self.resume()
-            elif self.state == 'over':
+            elif self.state == 'over' and not self.guest:
                 self.to_lobby()
+            elif self.state == 'online':
+                self.to_title()
+            elif self.state in ('joining', 'loading'):
+                self.to_online()
             elif self.state == 'title' and not from_pad:
                 self.quit()
 
-    def key(self, k):
+    def type_key(self, k, ch, mod):
+        """The online screen: arrows move, letters go into the name or the code."""
+        n, self.seek = len(self.options()), None
+        if k in (B.K_UP, B.K_DOWN, B.K_TAB):
+            self.sel = (self.sel + (-1 if k == B.K_UP or k == B.K_TAB and mod & B.KMOD_SHIFT else 1)) % n
+        elif k == B.K_ESCAPE:
+            self.to_title()
+        elif k in (B.K_RETURN, B.K_KP_ENTER):
+            if self.sel == 0:
+                self.sel = 1
+            else:
+                self.menu_act('ok')
+        elif k == B.K_BACKSPACE:
+            if self.sel == 0:
+                self.name = self.name[:-1]
+            else:
+                self.sel, self.code = 2, self.code[:-1]
+        elif k == B.K_v and mod & (B.KMOD_CTRL | B.KMOD_META):
+            self.sel, self.code, self.msg = 2, ''.join(q for q in clipboard().strip() if ' ' < q <= '~')[:30], ''
+        elif ch and ' ' <= ch <= '~':
+            if self.sel == 0:
+                self.name = (self.name + ch)[:12]
+            elif ch != ' ':
+                self.sel, self.code, self.msg = 2, (self.code + ch.upper())[:30], ''
+
+    def key(self, k, ch='', mod=0):
+        if self.state == 'online' and k != B.K_F11:
+            self.type_key(k, ch, mod)
+            return
         if k == B.K_m:
             self.snd.mute = not self.snd.mute
             return
@@ -2474,12 +3446,18 @@ class App:
         if st == 'game':
             if k == B.K_ESCAPE:
                 self.state, self.sel = 'paused', 0
+            elif self.net:
+                if k in SOLO['use']:
+                    self.use_mine()
             elif self.g.phase == 'play':
                 for c in self.g.cars:
                     if c.ctrl[0] == 'kb' and k in KB[c.ctrl[1]]['use']:
                         self.g.use_item(c)
+        elif st == 'lobby' and self.guest:
+            if k == B.K_ESCAPE:
+                self.to_online()
         elif st == 'lobby':
-            for name, m in KB.items():
+            for name, m in () if self.net else KB.items():
                 if k in m['u']:
                     self.join(('kb', name))
                     return
@@ -2496,14 +3474,18 @@ class App:
                 self.cycle_map()
             elif k == B.K_SPACE:
                 self.start()
+            elif k == B.K_c and self.host:
+                self.copy_code()
+            elif k == B.K_l and self.host:
+                self.copy_code(True)
             elif k == B.K_ESCAPE:
-                self.to_title()
+                self.menu_act('back')
         elif st == 'pick':
             if k == B.K_ESCAPE:
                 self.menu_act('back')
                 return
             c = self.pick['who']
-            m = KB[c.ctrl[1] if c.ctrl[0] == 'kb' else 'Arrows']
+            m = SOLO if self.net else KB[c.ctrl[1] if c.ctrl[0] == 'kb' else 'Arrows']
             if not self.pick_owner('kb'):
                 return
             for n, d in (('l', (-1, 0)), ('r', (1, 0)), ('u', (0, -1)), ('d', (0, 1))):
@@ -2522,6 +3504,16 @@ class App:
             elif k == B.K_ESCAPE:
                 self.menu_act('back')
 
+    def use_mine(self):
+        if self.guest:
+            self.use_q = True
+        elif self.g.phase == 'play' and self.g.me is not None and self.g.me >= 0:
+            self.g.use_item(self.g.cars[self.g.me])
+
+    def copy_code(self, far=False):
+        ok = clipboard(self.join_text() if far else self.net.short)
+        self.toast(('Long code copied' if far else 'Code copied') + '. Paste it to your friends.' if ok else 'Could not reach the clipboard')
+
     def pad_button(self, iid, b):
         if iid not in self.pads.pads:
             self.pads.scan()
@@ -2529,21 +3521,26 @@ class App:
         if st == 'game':
             if b == B.CONTROLLER_BUTTON_START:
                 self.state, self.sel = 'paused', 0
+            elif b == B.CONTROLLER_BUTTON_Y and self.net:
+                self.use_mine()
             elif b == B.CONTROLLER_BUTTON_Y and self.g.phase == 'play':
                 for c in self.g.cars:
                     if c.ctrl == ('pad', iid):
                         self.g.use_item(c)
+        elif st == 'lobby' and self.guest:
+            if b == B.CONTROLLER_BUTTON_BACK:
+                self.to_online()
         elif st == 'lobby':
-            if b == B.CONTROLLER_BUTTON_A:
+            if b == B.CONTROLLER_BUTTON_A and not self.net:
                 self.join(('pad', iid))
-            elif b == B.CONTROLLER_BUTTON_B:
+            elif b == B.CONTROLLER_BUTTON_B and not self.net:
                 self.leave(('pad', iid))
             elif b == B.CONTROLLER_BUTTON_X:
                 self.cycle_map()
             elif b == B.CONTROLLER_BUTTON_START:
                 self.start()
             elif b == B.CONTROLLER_BUTTON_BACK:
-                self.to_title()
+                self.menu_act('back')
         elif st == 'pick':
             if not self.pick_owner('pad', iid):
                 return
@@ -2579,10 +3576,10 @@ class App:
             if self.state == 'lobby':
                 self.prune()
         elif t == pygame.KEYDOWN:
-            self.key(e.key)
+            self.key(e.key, getattr(e, 'unicode', ''), getattr(e, 'mod', 0))
         elif t == getattr(pygame, 'CONTROLLERBUTTONDOWN', -1):
             self.pad_button(e.instance_id, e.button)
-        elif t == getattr(pygame, 'CONTROLLERAXISMOTION', -1) and self.state in ('title', 'paused', 'over', 'pick'):
+        elif t == getattr(pygame, 'CONTROLLERAXISMOTION', -1) and self.state in MENUS:
             if e.axis in (pygame.CONTROLLER_AXIS_LEFTX, pygame.CONTROLLER_AXIS_LEFTY):
                 v, k = e.value / 32767, (e.instance_id, e.axis)
                 d = -1 if v < -.6 else 1 if v > .6 else 0
@@ -2596,22 +3593,24 @@ class App:
                         self.menu_act('up' if d < 0 else 'down', True)
                 elif abs(v) < .3:
                     self.stick[k] = 0
-        elif t == pygame.MOUSEMOTION and self.state in ('title', 'paused', 'over', 'pick'):
+        elif t == pygame.MOUSEMOTION and self.state in MENUS:
             for i, r in enumerate(self.opt_rects):
                 if r.collidepoint(e.pos):
                     if self.state != 'pick':
                         self.sel = i
-                    elif not self.pick['who'].ai:
+                    elif self.can_pick():
                         self.pick['sel'] = i
         elif t == pygame.MOUSEBUTTONDOWN and e.button == 1:
             if self.state == 'over' and self.res_t < RES_TIME:
                 self.res_t = RES_TIME
-            elif self.state in ('title', 'paused', 'over', 'pick'):
+            elif self.state in MENUS:
                 for i, r in enumerate(self.opt_rects):
                     if r.collidepoint(e.pos):
                         if self.state != 'pick':
-                            self.options()[i][1]()
-                        elif not self.pick['who'].ai:
+                            self.sel = i
+                            if i < len(self.options()) and not (self.state == 'online' and i in (0, 2)):
+                                self.options()[i][1]()
+                        elif self.can_pick():
                             self.pick['sel'] = i
                             self.pick_ok()
                         return
@@ -2622,13 +3621,30 @@ class App:
                         return
 
     def tick(self, dt):
+        for q in self.toasts:
+            q[1] -= dt
+        self.toasts = [q for q in self.toasts if q[1] > 0]
         if self.state == 'pick':
             self.think_pick(dt)
-        elif self.state != 'paused':
-            self.g.update(dt, self.inputs)
-            if self.state == 'game' and self.g.phase == 'over':
-                self.state, self.sel, self.res_t = 'over', 0, 0.0
-            elif self.state == 'over':
+        elif self.state != 'paused' or self.net:
+            playing = self.state in ('game', 'paused')
+            if self.guest:
+                self.tick_guest(dt)
+            else:
+                if self.host and playing:
+                    self.net.pull()
+                    for c in self.g.cars:
+                        if c.ctrl[0] == 'net' and c.ctrl[1] != self.me and self.net.inp(c.ctrl[1])[2] & 4:
+                            self.g.use_item(c)
+                self.g.update(dt, self.inputs)
+                if playing and self.g.phase == 'over':
+                    self.state, self.sel, self.res_t = 'over', 0, 0.0
+                    return
+                if self.host and playing:
+                    self.ntick += 1
+                    if self.ntick % 4 == 0:
+                        self.net.send_snap(self.match, self.g.pack_net())
+            if self.state == 'over':
                 was, self.res_t = self.res_t, self.res_t + dt
                 if was < RES_TIME:                     # a note that climbs with the bars
                     k = int(24 * (1 - (1 - min(1, self.res_t / RES_TIME)) ** 1.7))
@@ -2640,7 +3656,11 @@ class App:
     def think_pick(self, dt):
         p = self.pick
         p['t'] += dt
+        if self.guest:
+            return
         if not p['who'].ai:
+            if self.net and p['t'] > PICK_TIME:
+                self.pick_ok()
             return
         p['hop'] -= dt                                 # a CPU looks around a bit, then takes one
         if p['hop'] <= 0:
@@ -2756,7 +3776,11 @@ class App:
             pill(scr, (c.x - 18, ly - 12, 36, 24))
             text(scr, 'IT', 17, c.col, (c.x, ly))
         elif not g.demo:
-            text(scr, c.name, 14, INK, (c.x, ly))
+            text(scr, c.name, 14, YEL if self.net and c.i == g.me else INK, (c.x, ly))
+        if self.net and not g.demo and c.i == g.me:              # an arrow over my own car
+            y = ly - 20 + round(math.sin(time.perf_counter() * 5) * 3)
+            pygame.draw.polygon(scr, (20, 20, 14), [(c.x - 10, y - 10), (c.x + 10, y - 10), (c.x, y + 4)])
+            pygame.draw.polygon(scr, YEL, [(c.x - 7, y - 8), (c.x + 7, y - 8), (c.x, y + 1)])
         if c.frz > 0 and g.phase == 'play':
             pill(scr, (c.x - 16, c.y + 20, 32, 24))
             text(scr, str(math.ceil(c.frz)), 17, YEL, (c.x, c.y + 32))
@@ -2831,7 +3855,7 @@ class App:
         sky = MAP['sky']
         if not sky:
             return
-        for i in range({'snow': 90, 'rain': 80, 'ember': 46, 'dust': 40}[sky]):
+        for i in range({'snow': 90, 'rain': 80, 'ember': 46, 'dust': 40, 'leaf': 34, 'star': 40}[sky]):
             a, b = (i * 97.31) % 1, (i * 57.77) % 1
             if sky == 'snow':
                 v = 16 + 22 * b
@@ -2845,6 +3869,13 @@ class App:
                     q = (t * 2 + a) % 1
                     X, Y = int((a * 7919 + int(t * 2 + a) * 131) % LW), int((b * 6151 + int(t * 2 + a) * 77) % LH)
                     pygame.draw.ellipse(lay, (150, 190, 240, int(110 * (1 - q))), (X - 3 * q, Y - 2 * q, 6 * q + 1, 4 * q + 1), 1)
+            elif sky == 'leaf':                                      # autumn leaves on the wind
+                x = (a * LW + t * (22 + 14 * b) + math.sin(t * 1.7 + i) * 10) % LW
+                y = (b * LH + t * (12 + 10 * a)) % LH
+                lay.fill((*((226, 120, 40), (240, 180, 60), (190, 70, 40))[i % 3], 210), (int(x), int(y), 2, 1 + int(t * 5 + i) % 2))
+            elif sky == 'star':                                      # drifting moon dust that twinkles
+                x, y = (a * LW + t * 3 * (1 + b)) % LW, (b * LH - t * 4 * a) % LH
+                lay.fill((230, 238, 255, int(90 + 90 * math.sin(t * 2.4 + i * 1.9))), (int(x), int(y), 1, 1))
             elif sky == 'ember':
                 y = (b * LH - t * (12 + 20 * a)) % LH
                 x = (a * LW + math.sin(t * 1.3 + i) * 12) % LW
@@ -2954,8 +3985,35 @@ class App:
     def render(self):
         if self.state == 'pick':
             self.draw_pick(time.perf_counter())
+            self.draw_net()
             self.snd.skid_vol(0)
             return
+        if self.guest and self.g.remote:                         # draw cars where they glide, not where they jumped to
+            for c in self.g.cars:
+                c.x, c.y, c.a = c.x + c.ox, c.y + c.oy, c.a + c.oa
+            try:
+                self.render_world()
+            finally:
+                for c in self.g.cars:
+                    c.x, c.y, c.a = c.x - c.ox, c.y - c.oy, c.a - c.oa
+        else:
+            self.render_world()
+        self.draw_net()
+
+    def draw_net(self):
+        """Who came and went, and how good the line is."""
+        scr = self.screen
+        for i, (s, left) in enumerate(self.toasts):
+            text(scr, s, 16, YEL if left > .5 else MUT, (16, 70 + i * 22), 'midleft')
+        if self.guest and self.state in ('game', 'paused'):
+            late = self.net.now - self.t_snap
+            if late > 1:
+                box(scr, (440, 300, 400, 50), radius=12)
+                text(scr, 'Waiting for the host...', 22, YEL, (640, 325))
+            ms = int(self.net.ping)
+            text(scr, f'{ms} ms', 14, MUT if ms < 120 else YEL if ms < 220 else (255, 90, 78), (W - 14, 16), 'midright', bold=False)
+
+    def render_world(self):
         g, scr, low, t = self.g, self.screen, self.low, time.perf_counter()
         low.blit(self.bg, (0, 0))
         low.blit(g.skid, (0, 0))
@@ -3063,12 +4121,14 @@ class App:
                 layer_.blit(small, small.get_rect(center=(w / 2, 110)))
             layer_.set_alpha(int(255 * max(0, a)))
             scr.blit(layer_, layer_.get_rect(center=(640, 400)))
-        slip = max([c.slip for c in al if not c.ai] or [0])
+        slip = max([c.slip for c in al if g.mine(c)] or [0])
         self.snd.skid_vol(0 if (g.demo or self.state != 'game') else min(.35, max(0, slip - 60) / 500))
         if self.state == 'lobby':
             self.draw_lobby(t)
         elif self.state == 'over':
             self.draw_results(t)
+        elif self.state == 'online':
+            self.draw_online(t)
         elif self.state != 'game':
             self.draw_menu()
 
@@ -3101,9 +4161,12 @@ class App:
             r = text(scr, 'DRIFT', 96, COLORS[0], (630, 170), 'midright')
             text(scr, 'TAG', 96, COLORS[1], (r.right + 24, 170), 'midleft')
             sub = 'Stay as close to IT as you dare. Closest for longest wins. Just do not get tagged.'
+        elif self.state in ('joining', 'loading'):
+            text(scr, 'Joining', 72, INK, (640, 170))
+            sub = 'Looking for the game' + '.' * (int(time.perf_counter() * 3) % 4) if self.state == 'joining' else 'Getting on the track'
         else:
-            text(scr, 'Paused', 72, INK, (640, 170))
-            sub = 'Esc or Menu button to resume'
+            text(scr, 'Menu' if self.net else 'Paused', 72, INK, (640, 170))
+            sub = 'Esc or Menu button to resume.' + ('  The others keep driving!' if self.net else '')
         text(scr, sub, 20, INK, (640, 240), bold=False)
         self.opt_rects = []
         for i, (label, _) in enumerate(opts):
@@ -3114,7 +4177,7 @@ class App:
         if self.state == 'title':
             n = len(self.pads.pads)
             box(scr, (240, 640, 800, 84), radius=16)
-            text(scr, f'Up to 10 cars, {len(MAPS)} maps, {len(ITEMS)} power-ups: 4 keyboard layouts, Xbox controllers and CPUs.',
+            text(scr, f'Up to 10 cars, {len(MAPS)} maps, {len(ITEMS)} power-ups. Friends online, keyboards, Xbox controllers and CPUs.',
                  18, INK, (640, 666), bold=False)
             text(scr, f'Controllers connected: {n}   |   M mute   |   F11 fullscreen', 16, MUT, (640, 698), bold=False)
             self.promo.draw(scr)
@@ -3182,9 +4245,10 @@ class App:
             scr.fill(COLORS[i % 10], (int(xx) // 2 * 2, int(y) // 2 * 2, 6, 6 if math.sin(t * 7 + i) > 0 else 2))
         text(scr, f'{w.name} picks the next map and a power-up.   {low_.name} has the fewest points and starts as IT.',
              18, INK, (640, 712), bold=False)
-        for i, (label, _) in enumerate(self.options()):
+        opts = self.options()
+        for i, (label, _) in enumerate(opts):
             r = pygame.Rect(0, 0, 230, 44)
-            r.center = (640 + (i - 1) * 250, 758)
+            r.center = (640 + round((i - (len(opts) - 1) / 2) * 250), 758)
             self.button(r, label, i == self.sel, 20)
             self.opt_rects.append(r)
 
@@ -3198,8 +4262,10 @@ class App:
                     scr.fill((13, 30, 20), (x * 128 + int(t * 20) % 128 // 2 * 2 - 64, y * 64, 128, 64))
         stage = p['stage']
         text(scr, f'{who.name}: pick {"the map" if stage == "map" else "your starting power-up"}', 48, who.col, (640, 56))
-        if who.ai:
+        if who.ctrl[0] == 'cpu' or not self.can_pick():
             tip = f'{who.name} is thinking...'
+        elif self.net:
+            tip = f'WASD or stick to choose, Space, Enter or A to take it (or click).   {max(0, math.ceil(PICK_TIME - p["t"]))} s left'
         elif who.ctrl[0] == 'pad':
             tip = 'Stick or D-pad to choose, A to take it'
         else:
@@ -3208,14 +4274,12 @@ class App:
         self.opt_rects = []
         if stage == 'map':
             for i, m in enumerate(MAPS):
-                r = pygame.Rect(120 + (i % 3) * 356, 134 + (i // 3) * 304, 328, 288)
+                r = pygame.Rect(34 + (i % 4) * 306, 128 + (i // 4) * 220, 294, 208)
                 sel = i == p['sel']
                 box(scr, r, (30, 62, 42) if sel else (16, 40, 26), 255, YEL if sel else (52, 84, 62), 12)
-                scr.blit(self.thumb(i), (r.x + 4, r.y + 4))
-                text(scr, m['name'], 26, YEL if sel else INK, (r.centerx, r.y + 228))
-                text(scr, m['note'], 14, MUT, (r.centerx, r.y + 254), bold=False)
-                if i == MAPI:
-                    text(scr, 'just played', 13, who.col, (r.centerx, r.y + 272), bold=False)
+                scr.blit(self.thumb(i), (r.x + 31, r.y + 6))
+                text(scr, m['name'], 24, YEL if sel else INK, (r.centerx, r.y + 168))
+                text(scr, 'just played' if i == MAPI else m['note'], 13, who.col if i == MAPI else MUT, (r.centerx, r.y + 192), bold=False)
                 self.opt_rects.append(r)
         else:
             for i, k in enumerate(ITEMS):
@@ -3234,17 +4298,21 @@ class App:
 
     def thumb(self, i):
         if ('thumb', i) not in self.cache:
-            self.cache[('thumb', i)] = pygame.transform.scale(map_thumb(i), (320, 200))
+            self.cache[('thumb', i)] = pygame.transform.smoothscale(pygame.transform.scale(map_thumb(i), (464, 290)), (232, 145))
         return self.cache[('thumb', i)]
 
     def draw_lobby(self, t):
         scr = self.screen
         self.dim(165)
-        text(scr, 'Lobby', 56, INK, (640, 50))
-        text(scr, 'Keyboard: press W, Up, I or T to join (S, Down, K or G to leave).   Controller: A to join, B to leave.',
-             17, INK, (640, 92), bold=False)
+        text(scr, 'Online lobby' if self.net else 'Lobby', 56, INK, (640, 50))
+        if self.net:
+            text(scr, 'Everybody drives with WASD (or arrow keys, or a controller) on their own computer.', 17, INK, (640, 92), bold=False)
+        else:
+            text(scr, 'Keyboard: press W, Up, I or T to join (S, Down, K or G to leave).   Controller: A to join, B to leave.',
+                 17, INK, (640, 92), bold=False)
         cw, ch, gap = 224, 132, 16
         x0 = (W - (5 * cw + 4 * gap)) // 2
+        self.btns = []
         for i in range(MAX_CARS):
             r = pygame.Rect(x0 + (i % 5) * (cw + gap), 122 + (i // 5) * (ch + gap), cw, ch)
             if i < len(self.slots):
@@ -3256,7 +4324,11 @@ class App:
                 img = pygame.transform.scale(img, (img.get_width() * PX, img.get_height() * PX))
                 scr.blit(img, (r.centerx - ax * PX, r.y + 36 - ay * PX))
                 hn = sum(1 for k, _ in self.slots[:i + 1] if k != 'cpu')
-                nm = f'P{hn}' if slot[0] != 'cpu' else 'CPU'
+                nm = self.names.get(slot[1], '...') if slot[0] == 'net' else f'P{hn}' if slot[0] != 'cpu' else 'CPU'
+                if self.host and slot[0] == 'net' and slot[1] != 0:          # throw somebody out
+                    q = pygame.Rect(r.right - 34, r.y + 8, 26, 26)
+                    self.button(q, 'x', False, 16)
+                    self.btns.append((q, lambda pid=slot[1]: self.net.kick(pid)))
                 text(scr, nm, 24, col, (r.centerx, r.y + 80))
                 a, b = self.slot_label(slot)
                 text(scr, a, 15, INK, (r.centerx, r.y + 104), bold=False)
@@ -3273,18 +4345,27 @@ class App:
         else:
             msg, mc = f'{n} cars - knockout: whoever is IT at the buzzer is out. Most secret danger points wins.', INK
         text(scr, msg, 18, mc, (640, 418), bold=False)
+        if self.guest:
+            text(scr, f'{self.names.get(0, "The host")} is setting up the game:  {MAP["name"]},  CPUs on {self.skill}', 22, YEL, (640, 468))
+            r = pygame.Rect(540, 700, 200, 44)
+            self.button(r, 'Leave  (Esc)', False, 18)
+            self.btns.append((r, self.to_online))
+            self.draw_online_help(512, 170)
+            return
         labels = [('+ CPU  (+)', self.add_cpu), ('- CPU  (-)', self.remove_cpu),
                   (f'CPU: {self.skill}  (Tab)', self.cycle_skill),
                   (f'Map: {MAP["name"]}  (N / X)', self.cycle_map), ('Start  (Space / Menu)', self.start),
-                  ('Back  (Esc)', self.to_title)]
+                  ('Back  (Esc)', lambda: self.menu_act('back'))]
         widths = [130, 130, 190, 240, 230, 130]
         x = (W - (sum(widths) + 12 * 5)) // 2
-        self.btns = []
         for (lab, fn), bw in zip(labels, widths):
             r = pygame.Rect(x, 446, bw, 44)
             self.button(r, lab, lab.startswith('Start') and n >= 2, 18)
             self.btns.append((r, fn))
             x += bw + 12
+        if self.host:
+            self.draw_code()
+            return
         box(scr, (150, 512, 980, 270), radius=16)
         for i, (lay, help_) in enumerate(KB_HELP):
             y = 540 + i * 34
@@ -3297,6 +4378,74 @@ class App:
         text(scr, 'map and a starting power-up. The fewest points starts as IT. Ramps launch you, ? boxes hold power-ups, off-road is slow.',
              15, INK, (640, 762), bold=False)
 
+    def draw_online_help(self, y, h):
+        scr = self.screen
+        box(scr, (150, y, 980, h), radius=16)
+        for i, (a, b) in enumerate((('Drive', 'WASD or arrow keys       Space drift       Shift boost       E or Enter use the item'),
+                                    ('Xbox', KB_HELP[-1][1]),
+                                    ('Points', 'The closer you stay to IT, the more secret danger points. They are shown at the end.'),
+                                    ('Winner', f'Most points picks the next of {len(MAPS)} maps and a power-up. Fewest points starts as IT.'))):
+            text(scr, a, 19, YEL, (180, y + 30 + i * 36), 'midleft')
+            text(scr, b, 16, INK, (290, y + 30 + i * 36), 'midleft', bold=False)
+
+    def draw_code(self):
+        """Host's lobby: how friends get in."""
+        scr, d = self.screen, self.door
+        box(scr, (150, 504, 980, 124), radius=16)
+        text(scr, 'Join code', 19, YEL, (180, 532), 'midleft')
+        text(scr, ' '.join(self.net.short), 44, INK, (290, 534), 'midleft')
+        text(scr, 'Friends type this under Play online.', 16, INK, (480, 534), 'midleft', bold=False)
+        r = pygame.Rect(930, 512, 180, 40)
+        self.button(r, 'Copy  (C)', True, 18)
+        self.btns.append((r, self.copy_code))
+        r = pygame.Rect(930, 578, 180, 36)
+        self.button(r, 'Long code  (L)', False, 16)
+        self.btns.append((r, lambda: self.copy_code(True)))
+        state = d.state if d else 'shut'
+        far = {'working': ('Asking your router to let friends in...', MUT),
+               'open': ('Friends anywhere else: send them the long code. Your router is letting them in.', (120, 230, 90)),
+               'shut': (f'Friends anywhere else: long code, after you forward UDP port {self.net.link.port} on your router.',
+                        (255, 190, 90))}[state]
+        text(scr, 'It works for everybody on your Wi-Fi' + (' or your Radmin VPN network.' if self.net.vpn else '. Radmin VPN (free) makes it work from anywhere.'),
+             16, INK, (180, 570), 'midleft', bold=False)
+        text(scr, far[0], 16, far[1], (180, 600), 'midleft', bold=False)
+        self.draw_online_help(638, 150)
+
+    def draw_online(self, t):
+        scr = self.screen
+        self.dim(195)
+        text(scr, 'Play online', 64, INK, (640, 90))
+        text(scr, 'Host a game and your friends join you, or join a friend. Everybody needs the same version of Drift Tag.', 18, MUT, (640, 142), bold=False)
+        opts = self.options()
+        self.sel = min(self.sel, len(opts) - 1)
+        self.opt_rects = []
+        y = 186
+        for i, (label, _) in enumerate(opts):
+            field, last = i in (0, 2), i == len(opts) - 1
+            r = pygame.Rect(0, 0, 620 if field or 3 < i < len(opts) - 1 else 300, 44)
+            r.center = (640, y + 22)
+            if i == 4 and not last:
+                text(scr, 'Games near you', 18, YEL, (640, y + 4))
+                r.y = y + 20
+                y += 20
+            if i == 2:
+                r.y = y = y + 18
+            if field:
+                box(scr, r, (12, 30, 20), 255, YEL if i == self.sel else (58, 96, 68), 10)
+                blink = '_' if i == self.sel and t % 1 < .5 else ''
+                text(scr, label + blink, 22, INK, (r.x + 20, r.centery), 'midleft')
+                if i == 2 and not self.code:
+                    text(scr, '4 characters, or Ctrl+V to paste', 16, (110, 140, 120), (r.x + 190, r.centery), 'midleft', bold=False)
+            else:
+                self.button(r, label, i == self.sel, 20)
+            self.opt_rects.append(r)
+            y += 54 if i != 3 else 66
+        if len(opts) == 5:
+            text(scr, 'Looking for games on your network and Radmin VPN' + '.' * (int(t * 2) % 4), 16, MUT, (640, y + 22), bold=False)
+        if self.msg:
+            box(scr, (240, 716, 800, 44), radius=12)
+            text(scr, self.msg, 18, (255, 170, 90), (640, 738), bold=False)
+
     def run(self):
         clock = pygame.time.Clock()
         acc = 0.0
@@ -3308,16 +4457,52 @@ class App:
             dt = min(.05, clock.tick(120) / 1000)
             for e in pygame.event.get():
                 self.event(e)
+            self.net_poll(time.perf_counter())
             acc += dt
             while acc >= DT:
                 self.tick(DT)
                 acc -= DT
             self.render()
             pygame.display.flip()
+        self.leave_net()
         pygame.quit()
 
 
 # ------------------------------------------------------------------ self-test
+class FakeWire:
+    """A pretend internet for the tests: delay, jitter and lost packets, on a clock of its own."""
+
+    def __init__(self):
+        self.now, self.box, self.rnd, self.size, self.n = 100.0, [], random.Random(5), 0, 0
+
+    def link(self, name, delay=0.0, jitter=0.0, loss=0.0):
+        w = self
+
+        class L:
+            port = 27115
+            addr = (name, 27115)
+            line = [delay, jitter, loss]
+
+            def send(self, to, data):
+                w.size, w.n = max(w.size, len(data)), w.n + 1
+                d, j, l = [max(p, q) for p, q in zip(self.line, w.lines.get(to, (0, 0, 0)))]
+                if w.rnd.random() >= l:
+                    w.box.append((w.now + d + w.rnd.random() * j, to, self.addr, data))
+
+            def recv(self):
+                due = sorted((m for m in w.box if m[1] == self.addr and m[0] <= w.now), key=lambda m: m[0])
+                w.box = [m for m in w.box if not (m[1] == self.addr and m[0] <= w.now)]
+                return [(m[2], m[3][4:5], m[3][5:]) for m in due if m[3][:4] == net.MAGIC]
+
+            def close(self):
+                pass
+        l = L()
+        self.lines[l.addr] = l.line
+        return l
+
+    lines = {}
+
+
 class FakePad:
     fake = True
     name = 'Test pad'
@@ -3335,11 +4520,11 @@ class FakePad:
         return True
 
 
-PARTS = ('core', 'items', 'duel', 'ten')
+PARTS = ('core', 'items', 'duel', 'ten', 'online')
 
 
 def selftest(out, parts=PARTS):
-    """All parts by default; name some (core items duel ten) to run them side by side in separate processes."""
+    """All parts by default; name some (core items duel ten online) to run them side by side in separate processes."""
     os.makedirs(out, exist_ok=True)
     app = App()
     g = app.g
@@ -3632,7 +4817,7 @@ def selftest(out, parts=PARTS):
         gift = ITEMS[app.pick['sel']]
         shot('13_pick_item')
         key(B.K_SPACE)
-        check(app.state == 'game' and MAPI == want == 4, f'the next game is on the picked map ({MAP["name"]})')
+        check(app.state == 'game' and MAPI == want == 5, f'the next game is on the picked map ({MAP["name"]})')
         check(g.cars[1].item == gift and g.it is g.cars[3], f'winner starts with {gift}, fewest points starts as IT')
         g.winner, g.phase = g.cars[4], 'over'
         app.tick(DT)
@@ -3691,6 +4876,345 @@ def selftest(out, parts=PARTS):
 
     if 'ten' in parts:
         ten()
+
+    def online():
+        """A host and two friends over a bad line, then real sockets on this computer."""
+        for ip, vpn in (('84.12.200.7', None), ('84.12.200.7', '26.1.2.3')):
+            code = net.make_code(ip, 27116, 54321, vpn)
+            ok = net.read_code(code.lower().replace('-', ' ')) == ([(q, 27116) for q in (ip, vpn) if q], 54321)
+            check(ok, f'join code {code} survives the trip')
+        bad = 0
+        for s in ('', 'hello', '1.2.3', '999.1.1.1', 'ZZZZZ-ZZZZZ-ZZZ', '26.1.2.3:0', 'U' * 13):
+            try:
+                net.read_code(s)
+            except ValueError:
+                bad += 1
+        check(bad == 7 and net.read_code('26.1.2.3')[0][0] == ('26.1.2.3', net.PORT), 'bad codes are refused, plain addresses work')
+
+        random.seed(11)
+        wire = FakeWire()
+        host, near_, far = app, App(), App()
+        everyone = (host, near_, far)
+        host.name, near_.name, far.name = 'Hosty', 'Nia', 'Nia'
+        drive = {}
+        for q in everyone:
+            q.my_input = lambda q=q: drive.get(q, Inp()) if q.state == 'game' else Inp()
+
+        def run(secs, each=None):
+            for _ in range(int(secs * 60)):
+                wire.now += 1 / 60
+                for q in everyone:
+                    q.net_poll(wire.now)
+                    q.tick(DT)
+                    q.tick(DT)
+                if each:
+                    each()
+
+        def press(q, k):
+            q.event(pygame.event.Event(pygame.KEYDOWN, key=k, unicode='', mod=0))
+
+        def snap(q, name):
+            q.render()
+            pygame.image.save(q.screen, os.path.join(out, name + '.png'))
+
+        host.set_map(0)
+        host.to_title()
+        host.to_online()
+        host.host_game(wire.link('host'))
+        host.net.vpn = '26.1.2.3'
+        far.join_game([('host', 27115)], host.net.secret ^ 1, wire.link('10.0.0.9'))
+        run(1)
+        check(far.state == 'online' and 'code' in far.msg, f'a wrong code is turned away ({far.msg})')
+        real = net.Client(wire.link('10.0.0.8'), '0.0.1', 'Old', [('host', 27115)], host.net.secret)
+        real.poll(wire.now)
+        run(.3)
+        real.poll(wire.now)
+        check(real.state == 'lost' and 'version' in real.why, f'an old version is turned away ({real.why})')
+        near_.join_game([('host', 27115)], host.net.secret, wire.link('10.0.0.1', .01, .005))
+        run(.5)
+        far.join_game([('host', 27115)], host.net.secret, wire.link('10.0.0.2', .06, .03, .06))
+        run(2)
+        check(near_.state == far.state == 'lobby' and host.humans() == 3, f'two friends join the lobby ({host.names})')
+        check(len(set(host.names.values())) == 3, 'two friends with the same name get different names')
+        for _ in range(3):
+            press(host, B.K_EQUALS)
+        press(near_, B.K_EQUALS)
+        run(.5)
+        check(len(host.slots) == 6 and far.slots == host.slots, 'the host adds CPUs and friends see them')
+        snap(host, '20_host_lobby')
+        snap(far, '21_friend_lobby')
+        press(host, B.K_SPACE)
+        run(.6)
+        hg, ng, fg = host.g, near_.g, far.g
+        check(near_.state == far.state == 'game' and [c.name for c in fg.cars] == [c.name for c in hg.cars],
+              f'the match starts for everybody ({[c.name for c in hg.cars]})')
+        check(hg.me == 0 and ng.me == 1 and fg.me == 2 and all(c.ctrl[0] == ('net' if c.i < 3 else 'cpu') for c in fg.cars), 'everybody has a car of their own')
+        run(3)
+        check(hg.phase == fg.phase == 'play', 'and starts at the same time')
+        # ---- driving: each friend steers their own car
+        for q, c in zip(everyone, hg.cars):
+            q.at = (c.x, c.y)
+        hg.it, hg.time_left = hg.cars[3], 40
+        hg.cars[3].frz = 9
+        hg.tag_cd = 99                                           # no tags while we measure
+        for c in hg.cars[:3]:                                    # a bot may have caught or hit somebody already
+            c.frz = c.ice = c.spin = c.air = 0.0
+            c.reset(*frame_at(LS, 30 + 40 * c.i))
+        for q, c in zip(everyone, hg.cars):
+            q.at = (c.x, c.y)
+        run(.4)
+        drive[near_], drive[far] = Inp(1, .3), Inp(1, -.4)
+        before = (fg.cars[2].vx, fg.cars[2].vy)
+        run(1 / 60)
+        check((fg.cars[2].vx, fg.cars[2].vy) != before, 'my own car obeys at once, whatever the ping')
+        err, jump, last, worst = [], [], [None], []
+
+        lag, real_apply = [], fg.apply_net
+
+        def spy(blob, ahead):
+            c = fg.cars[2]
+            x, y = c.x, c.y
+            real_apply(blob, ahead)
+            if math.hypot(c.vx, c.vy) > 100:                     # only while really moving
+                lag.append(len(ahead))
+                jump.append(math.hypot(c.x - x, c.y - y))
+        fg.apply_net = spy
+
+        def watch():
+            c = fg.cars[2]
+            s = (c.x + c.ox, c.y + c.oy)
+            if last[0]:
+                worst.append(math.hypot(s[0] - last[0][0], s[1] - last[0][1]) - math.hypot(c.vx, c.vy) / 60)
+            last[0] = s
+            err.append(math.hypot(ng.cars[1].x - hg.cars[1].x, ng.cars[1].y - hg.cars[1].y))
+        for k in range(12):                                      # weave about; keep bots and items out of it
+            drive[far] = Inp(1, .7 if k % 4 in (1, 2) else -.7, 1 if k % 3 == 0 else 0)
+            if k % 4 == 0:                                       # back to a straight bit of road
+                fg.apply_net = real_apply
+                c = hg.cars[2]
+                c.reset(*frame_at(LS, 40 + 8 * k))
+                c.vx, c.vy = math.cos(c.a) * 200, math.sin(c.a) * 200
+                run(.35)
+                fg.apply_net, last[0] = spy, None
+            for c in hg.cars:
+                c.item = None if c.i < 3 else c.item
+            run(.35, watch)
+        fg.apply_net = real_apply
+        jump.sort()
+        worst.sort()
+        moved = [math.hypot(c.x - q.at[0], c.y - q.at[1]) for q, c in zip(everyone, hg.cars)]
+        check(moved[1] > 60 and moved[2] > 60, f'the host sees the friends drive ({moved[1]:.0f}, {moved[2]:.0f} px)')
+        check(len(lag) > 40 and sum(lag) / len(lag) > 12 and jump[len(jump) // 2] < 6 and worst[int(len(worst) * .95)] < 8,
+              f'at {far.net.ping:.0f} ms ping with 6% loss: {len(lag)} updates, each replays {sum(lag) / len(lag):.0f} ticks and moves my car {jump[len(jump) // 2]:.2f} px (95%: {jump[int(len(jump) * .95)]:.2f}), '
+              f'extra step per frame 95%: {worst[int(len(worst) * .95)]:.1f} px')
+        hg.cars[2].reset(*frame_at(LS, 60))
+        drive[far] = Inp(1)
+        run(.7)
+        gap = math.hypot(fg.cars[2].x - hg.cars[2].x, fg.cars[2].y - hg.cars[2].y)
+        sp = math.hypot(hg.cars[2].vx, hg.cars[2].vy)
+        check(sp > 60 and 0 < gap < sp * .3 + 10, f'when the host moves a car, friends follow ({gap:.0f} px ahead of the host at {sp:.0f} px/s)')
+        lead = [math.hypot(a.vx, a.vy) * (far.net.ping / 1000 + .1) + 30 for a in hg.cars]
+        off = [math.hypot(a.x - b.x, a.y - b.y) for a, b in zip(fg.cars, hg.cars)]
+        check(all(o < l for o, l in zip(off, lead)), f'all cars are where they should be ({max(off):.0f} px apart at most)')
+        snap(far, '22_friend_game')
+        # ---- power-ups, effects, tags
+        c = hg.cars[2]
+        c.reset(*frame_at(LS, 60))
+        c.item, hg.phase, hg.time_left, hg.oils, hg.rockets, hg.twisters = 'blast', 'play', 40, [], [], []
+        for q in hg.cars[3:]:
+            q.item = None
+        for q in hg.spots:                                       # nothing to pick up on the way
+            q[2] = 9.0
+        used = hg.stats['used'].get('blast', 0)
+        run(.4)
+        check(fg.cars[2].item == 'blast', 'friends see their own power-up')
+        n0 = len(fg.fxs)
+        press(far, B.K_e)
+        run(.35)
+        check(hg.stats['used'].get('blast', 0) == used + 1 and fg.cars[2].item is None and len(fg.fxs) > n0,
+              f"E uses it, once, and the effects reach every screen (used {hg.stats['used'].get('blast', 0) - used}, "
+              f"now {fg.cars[2].item}, effects {n0} -> {len(fg.fxs)}, {hg.phase}, frozen {hg.cars[2].frz:.1f} {hg.cars[2].ice:.1f})")
+        hg.do_tag(hg.cars[1])
+        run(.4)
+        check(ng.it is ng.cars[1] and fg.it is fg.cars[1] and fg.ban and fg.ban[0] == 'TAG!', 'a tag shows up everywhere')
+        for kind in ITEMS:                                       # every effect must survive the trip
+            c = hg.cars[2]
+            c.item, c.air, c.frz, c.ice, c.spin, hg.phase, hg.time_left = kind, 0, 0, 0, 0, 'play', 30
+            hg.use_item(c)
+            run(.12)
+            far.render()
+        check(far.state == 'game' and far.net.state == 'in', 'all power-ups draw on a friend\'s screen')
+        st = json.dumps(host.status())
+        check('pts' not in st and not any(c.pts or c.rpts for c in fg.cars), 'danger points stay secret during the match')
+        # ---- esc does not stop the others
+        press(far, B.K_ESCAPE)
+        t0 = hg.time_left
+        run(.3)
+        check(far.state == 'paused' and hg.time_left < t0 or hg.phase != 'play', 'the menu does not pause the others')
+        press(far, B.K_ESCAPE)
+        # ---- rubbish on the line
+        rnd = random.Random(3)
+        f = next(f for f in host.net.friends.values() if f.pid == far.me)
+        for k in range(600):
+            junk = bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 90)))
+            for kind in (b'C', b'H', b'F', b'B'):
+                wire.box.append((wire.now, ('host', 27115), ('10.0.0.2', 27115), net.MAGIC + kind + (f.tok if k % 2 and kind != b'B' else b'') + junk))
+            for kind in (b'S', b'G', b'W', b'B' if k % 2 == 0 else b'D'):
+                wire.box.append((wire.now, ('10.0.0.2', 27115), ('host', 27115), net.MAGIC + kind + (host.net.sess if k % 2 and kind != b'B' else b'') + junk))
+        for _ in range(600):
+            try:
+                fg.show([-1, rnd.choice('snzwklbf'), *[rnd.choice([None, 'x', 1e9, -5, [], [1, 2, 3], float('nan'), {}]) for _ in range(rnd.randrange(12))]])
+            except (TypeError, ValueError, IndexError, KeyError):
+                pass
+        near_.render()
+        run(.3)
+        far.net.snap_seq, f.seen = host.net.snap_seq, far.ntick      # signed junk may upset the counters, as only a real player could
+        run(.5)
+        if far.net and far.net.state == 'in':
+            far.render()
+        check(near_.net.state == 'in' and host.net.by_pid(near_.me) is not None, 'junk packets do no harm')
+        check(wire.size <= net.MAX_PACKET, f'largest packet {wire.size} bytes')
+        # ---- the end: the friend with the most points picks
+        if far.state not in ('game', 'paused') or hg.phase == 'over':
+            check(False, f'far friend is still in the match ({far.state}, {far.msg})')
+            return
+        for c, p in zip(hg.cars, (10, 50, 90, 5, 30, 20)):
+            c.pts = p
+        hg.winner, hg.phase = hg.cars[2], 'over'
+        run(.5)
+        check(near_.state == far.state == 'over' and [round(c.pts) for c in fg.cars] == [10, 50, 90, 5, 30, 20],
+              f'the bars show up on every screen ({host.state}, {near_.state}, {far.state}, {far.msg}, {[round(c.pts) for c in fg.cars]})')
+        run(RES_TIME + .5)
+        snap(far, '23_friend_results')
+        check([l for l, _ in far.options()][0] == 'Next game' and len(near_.options()) == 1, 'the winner may go on, others wait')
+        press(far, B.K_RETURN)
+        run(.6)
+        check(host.state == near_.state == far.state == 'pick' and far.can_pick() and not host.can_pick(), 'the friend with the most points picks')
+        press(near_, B.K_d)
+        press(host, B.K_d)
+        for k in (B.K_s, B.K_s, B.K_d, B.K_d, B.K_a):
+            press(far, k)
+        run(.5)
+        check(host.pick['sel'] == near_.pick['sel'] == far.pick['sel'] == 9, 'everybody watches the winner choose')
+        snap(far, '24_friend_pick')
+        press(far, B.K_SPACE)
+        run(.5)
+        check(far.pick['stage'] == 'item', 'then a power-up')
+        press(far, B.K_d)
+        press(far, B.K_SPACE)
+        run(1)
+        check(MAPI == 9 and host.state == far.state == near_.state == 'game' and hg.cars[2].item == ITEMS[1] and hg.it is hg.cars[3],
+              f'next game: {MAP["name"]}, winner has {hg.cars[2].item}, fewest points is IT')
+        run(3)
+        # ---- leaving
+        near_.to_online()
+        run(.5)
+        c = hg.cars[1]
+        check(c.ai is not None and ('net', 1) not in host.slots and hg.phase == 'play', 'somebody leaves: the CPU drives their car on')
+        host.net.kick(far.me)
+        run(.5)
+        check(far.state == 'online' and 'removed' in far.msg and far.g.demo, f'the host can remove somebody ({far.msg})')
+        host.to_lobby()
+        near_.join_game([('host', 27115)], host.net.secret, wire.link('10.0.0.1', .01, .005))
+        run(1)
+        check(near_.state == 'lobby' and host.humans() == 2, 'and friends can come back')
+        host.to_online()
+        run(.5)
+        check(near_.state == 'online' and 'closed' in near_.msg, f'closing the game tells everybody ({near_.msg})')
+        near_.sel = 1
+        near_.code = ''
+        for ch in 'abc-12':
+            near_.event(pygame.event.Event(pygame.KEYDOWN, key=ord(ch), unicode=ch, mod=0))
+        check(near_.code == 'ABC-12', 'letters go into the code field')
+        ok = clipboard('AB-CD')
+        near_.event(pygame.event.Event(pygame.KEYDOWN, key=B.K_v, unicode='', mod=B.KMOD_CTRL))
+        check(ok and near_.code == 'AB-CD', 'copy and paste work')
+        near_.finder.games[('26.1.2.3', 27115)] = dict(name='Sam', n=3, busy=False, ver=VERSION, id='x', t=time.perf_counter())
+        snap(near_, '25_online_menu')
+        # ---- four-character codes
+        near_.finder.games.clear()
+        near_.code = 'zz9z'
+        press(near_, B.K_RETURN) if near_.sel == 2 else near_.join_code()
+        run(7)
+        check(near_.state == 'online' and 'ZZ9Z' in near_.msg, f'an unknown short code says so ({near_.msg})')
+        for q in everyone:
+            q.leave_net()
+            del q.my_input
+        # ---- real sockets, this computer only
+        host.host_game(net.Link(None, '127.0.0.1'))
+        port = host.net.link.port
+        fnd = net.Finder(['127.0.0.1'], [('127.0.0.1', port)])
+        near_.join_game([('127.0.0.1', port)], host.net.secret)
+        t1 = time.perf_counter()
+        while time.perf_counter() - t1 < 4 and not (near_.state == 'lobby' and fnd.found()):
+            for q in (host, near_):
+                q.net_poll(time.perf_counter())
+            fnd.poll(time.perf_counter())
+            time.sleep(.005)
+        check(near_.state == 'lobby' and host.humans() == 2, f'joins over a real socket in {time.perf_counter() - t1:.2f}s')
+        check(bool(fnd.found()) and fnd.found()[0][1]['name'] == 'Hosty', 'the game is found on the network without a code')
+        near_.to_online()
+        near_.finder.close()
+        near_.finder, near_.sel = net.Finder(['127.0.0.1'], [('127.0.0.1', port)]), 2
+        code = host.net.short
+        near_.code = ''
+        for ch in code.lower():
+            near_.event(pygame.event.Event(pygame.KEYDOWN, key=ord(ch), unicode=ch, mod=0))
+        near_.event(pygame.event.Event(pygame.KEYDOWN, key=B.K_RETURN, unicode='', mod=0))
+        t1 = time.perf_counter()
+        while time.perf_counter() - t1 < 4 and near_.state != 'lobby':
+            for q in (host, near_):
+                q.net_poll(time.perf_counter())
+            time.sleep(.005)
+        check(len(code) == 4 and near_.state == 'lobby', f'typing the four-character code {code} joins the game')
+        codes = {net.short_code() for _ in range(300)}
+        check(all(net.read_short(q) == q for q in codes) and len(codes) > 290 and not net.read_short('ABCD'), 'short codes are always readable')
+        fnd.close()
+        host.leave_net()
+        near_.leave_net()
+        door()
+
+    def door():
+        """Opening the router, against a pretend router on this computer."""
+        import http.server
+        import threading
+        log = []
+
+        class Router(http.server.BaseHTTPRequestHandler):
+            def reply(self, s):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(s.encode())
+
+            def do_GET(self):
+                self.reply('<root xmlns="urn:schemas-upnp-org:device-1-0"><device><serviceList><service><serviceType>'
+                           'urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl</controlURL>'
+                           '</service></serviceList></device></root>')
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length'])).decode()
+                log.append((self.headers['SOAPAction'].split('#')[1].strip('"'), body))
+                self.reply('<NewExternalIPAddress>84.12.200.7</NewExternalIPAddress>')
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Router)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        at = [f'http://127.0.0.1:{srv.server_port}/d.xml']
+        d = net.Door(27115, at, lambda: '84.12.200.7')
+        d.th.join(5)
+        d.close()
+        names = [n for n, _ in log]
+        check(d.state == 'open' and names == ['AddPortMapping', 'GetExternalIPAddress', 'DeletePortMapping']
+              and '<NewInternalPort>27115<' in log[0][1] and '<NewProtocol>UDP<' in log[0][1], f'the router is opened and closed again ({names})')
+        d = net.Door(27115, at, lambda: '91.1.1.1')
+        d.th.join(5)
+        check(d.state == 'shut' and d.ip == '91.1.1.1', 'a second router in the way is noticed')
+        d.close()
+        srv.shutdown()
+
+    if 'online' in parts:
+        online()
     print('SELFTEST', 'OK' if not fails else f'FAILED: {fails}')
     pygame.quit()
     return 0 if not fails else 1

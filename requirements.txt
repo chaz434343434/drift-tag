@@ -1,0 +1,4 @@
+pygame==2.6.1
+numpy==2.0.2
+certifi==2025.11.12
+pyinstaller==6.15.0

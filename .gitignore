@@ -6,3 +6,4 @@ selftest_out/
 *.old
 *.new
 *.part
+.venv/
